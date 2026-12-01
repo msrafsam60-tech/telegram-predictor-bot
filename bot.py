@@ -344,8 +344,8 @@ live_state      = {}
 # ╚══════════════════════════════════════════════════════════════════════════╝
 CUSTOM_EMOJI_IDS = {
     # ── মেইন মেনু (নিচের Reply Keyboard) ──────────────────────────────────
-    "join_live":      "",   # 🔴 JOIN LIVE
-    "join_ch":        "",   # 🟢 JOIN CH/GRP
+    "join_live":      "6312235051778056164",   # 🔴 JOIN LIVE
+    "join_ch":        "6311983130471308119",   # 🟢 JOIN CH/GRP
     "add_account":    "",   # ➕ ADD ACCOUNT
     "all_account":    "",   # 🗄️ ALL ACCOUNT
     "add_admin":      "",   # ➕ ADD ADMIN
