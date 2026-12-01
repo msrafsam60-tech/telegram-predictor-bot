@@ -7,6 +7,7 @@ import re
 import time
 import zipfile
 import secrets
+import unicodedata
 import contextvars
 from datetime import datetime, timezone, timedelta
 from functools import partial
@@ -20,7 +21,7 @@ from telegram import (
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, ConversationHandler, TypeHandler, filters
+    CallbackQueryHandler, ContextTypes, ConversationHandler, ExtBot, TypeHandler, filters
 )
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -196,8 +197,13 @@ ALL_MENU_KEYWORDS = (
 )
 
 
+def _norm(text: str) -> str:
+    """𝗕𝗢𝗟𝗗 unicode বাটন-লেখাকেও সাধারণ ইংরেজি বড় হাতের অক্ষরে নামিয়ে আনে।"""
+    return unicodedata.normalize("NFKC", text or "").upper()
+
+
 def is_menu_button(text: str) -> bool:
-    t = (text or "").upper()
+    t = _norm(text)
     return any(k in t for k in ALL_MENU_KEYWORDS)
 
 
@@ -344,8 +350,8 @@ live_state      = {}
 # ╚══════════════════════════════════════════════════════════════════════════╝
 CUSTOM_EMOJI_IDS = {
     # ── মেইন মেনু (নিচের Reply Keyboard) ──────────────────────────────────
-    "join_live":      "6312235051778056164",   # 🔴 JOIN LIVE
-    "join_ch":        "6311983130471308119",   # 🟢 JOIN CH/GRP
+    "join_live":      "",   # 🔴 JOIN LIVE
+    "join_ch":        "",   # 🟢 JOIN CH/GRP
     "add_account":    "",   # ➕ ADD ACCOUNT
     "all_account":    "",   # 🗄️ ALL ACCOUNT
     "add_admin":      "",   # ➕ ADD ADMIN
@@ -408,6 +414,7 @@ CUSTOM_EMOJI_IDS = {
     "send":           "",   # 📤 Send
     "note":           "",   # 📝 Note
     "skip":           "",   # ⚡ Skip approval
+    "emoji_mgr":      "",   # 💎 Emoji Manager
 
     # ── সাধারণ বাটন (Add Account / Remove ইত্যাদি) ─────────────────────────
     "resend":         "",   # 🔄 Resend Code
@@ -421,6 +428,28 @@ for _k in list(CUSTOM_EMOJI_IDS):
     _v = _env("EMOJI_" + _k.upper())
     if _v:
         CUSTOM_EMOJI_IDS[_k] = _v
+
+# ── Bot-এর ভিতর থেকে (Admin Panel → Emoji Manager) সেট করা ID এখানে সেভ হয় ────────
+CODE_EMOJI_DEFAULTS = dict(CUSTOM_EMOJI_IDS)
+EMOJI_FILE = dpath("emoji.json")
+_emoji_state = _read_json(EMOJI_FILE, {})
+if not isinstance(_emoji_state, dict):
+    _emoji_state = {}
+SLOT_OVERRIDES: dict = dict(_emoji_state.get("slots") or {})   # বাটন-স্লট → ID
+EMOJI_MAP: dict = dict(_emoji_state.get("map") or {})          # সাধারণ emoji → Premium ID (সব মেসেজে)
+PREMIUM_ENABLED = bool(_emoji_state.get("enabled", True))
+for _k, _v in SLOT_OVERRIDES.items():
+    if _k in CUSTOM_EMOJI_IDS:
+        CUSTOM_EMOJI_IDS[_k] = _v
+
+
+def save_emoji():
+    _write_json(EMOJI_FILE, {"enabled": PREMIUM_ENABLED, "slots": SLOT_OVERRIDES, "map": EMOJI_MAP})
+
+
+def _ekey(e: str) -> str:
+    return (e or "").replace("\ufe0f", "")
+
 
 FALLBACK_EMOJI = {
     "join_live": "🔴", "join_ch": "🟢", "add_account": "➕", "all_account": "🗄️",
@@ -436,12 +465,126 @@ FALLBACK_EMOJI = {
     "edit": "✏️", "toggle_on": "🟢", "toggle_off": "🔴", "generate": "✅",
     "request_access": "📝", "send": "📤", "note": "📝", "skip": "⚡",
     "resend": "🔄", "cancel": "❌", "remove": "🗑️", "confirm": "✅",
+    "emoji_mgr": "💎", "bolt": "⚡", "cam": "🎥", "ok": "✅", "party": "🎉", "key": "🔑",
+    "crown": "👑", "shield": "🛡️", "lock": "🔐",
 }
+
+
+def slot_id(key: str) -> str:
+    """বাটন/স্লটের Premium ID: আগে স্লটের নিজের ID, না থাকলে তার সাধারণ emoji-র Map ID।"""
+    if not PREMIUM_ENABLED:
+        return ""
+    eid = CUSTOM_EMOJI_IDS.get(key, "")
+    if eid:
+        return eid
+    return EMOJI_MAP.get(_ekey(FALLBACK_EMOJI.get(key, "")), "")
+
+
+def bold_text(s: str) -> str:
+    """বাটনের লেখা 𝗕𝗢𝗟𝗗 করে (Telegram বাটনে ফরম্যাটিং চলে না, তাই Unicode bold)।"""
+    out = []
+    for ch in s:
+        if "A" <= ch <= "Z":
+            out.append(chr(0x1D5D4 + ord(ch) - 65))
+        elif "a" <= ch <= "z":
+            out.append(chr(0x1D5EE + ord(ch) - 97))
+        elif "0" <= ch <= "9":
+            out.append(chr(0x1D7EC + ord(ch) - 48))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+EMOJI_RE = re.compile(
+    "(?:[\U0001F1E6-\U0001F1FF]{2}|"
+    "[\u00A9\u00AE\u203C\u2049\u2122\u2139\u231A\u231B\u2328\u23CF\u23E9-\u23F3\u23F8-\u23FA"
+    "\u24C2\u25B6\u25C0\u2600-\u27BF\u2934\u2935\u2B05-\u2B07\u2B1B\u2B1C\u2B50\u2B55"
+    "\u3030\u303D\u3297\u3299\U0001F000-\U0001FAFF][\U0001F3FB-\U0001F3FF]?)"
+    "\uFE0F?(?:\u200D[\u2600-\u27BF\u2640\u2642\U0001F000-\U0001FAFF]\uFE0F?)*"
+)
+_TAG_RE = re.compile(r"(<[^>]*>)")
+_TAGNAME_RE = re.compile(r"</?\s*([A-Za-z0-9-]+)")
+
+
+def premium_html(text: str, plain: bool = False) -> str:
+    """প্রতিটি মেসেজ BOLD করে + Map-এ থাকা emoji-কে Premium emoji বানায়।
+    plain=True হলে আগে HTML escape করা হয় (যে মেসেজে parse_mode ছিল না)।"""
+    if plain:
+        text = html_escape(text, quote=False)
+    out, stack = [], []
+    for tok in _TAG_RE.split(text):
+        if not tok:
+            continue
+        if len(tok) > 1 and tok[0] == "<" and tok.endswith(">") and (tok[1].isalpha() or tok[1] == "/"):
+            m = _TAGNAME_RE.match(tok)
+            name = m.group(1).lower() if m else ""
+            if tok.startswith("</"):
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i] == name:
+                        del stack[i:]
+                        break
+            elif not tok.endswith("/>"):
+                stack.append(name)
+            out.append(tok)
+            continue
+        if any(t in stack for t in ("pre", "code", "tg-emoji")):
+            out.append(tok)
+            continue
+        bold_ctx = any(t in stack for t in ("b", "strong"))
+        use_map = PREMIUM_ENABLED and EMOJI_MAP
+        run = []
+
+        def flush():
+            s = "".join(run)
+            run.clear()
+            if not s:
+                return
+            out.append(s if (bold_ctx or not s.strip()) else f"<b>{s}</b>")
+
+        pos = 0
+        for m in EMOJI_RE.finditer(tok):
+            eid = EMOJI_MAP.get(_ekey(m.group(0))) if use_map else None
+            if not eid:
+                continue
+            run.append(tok[pos:m.start()])
+            flush()
+            out.append(f'<tg-emoji emoji-id="{eid}">{m.group(0)}</tg-emoji>')
+            pos = m.end()
+        run.append(tok[pos:])
+        flush()
+    return "".join(out)
+
+
+class PremiumBot(ExtBot):
+    """সব sendMessage / editMessageText / caption-কে BOLD + Premium emoji করে পাঠায়।
+    কোনো কারণে রূপান্তর ব্যর্থ হলে আসল মেসেজই যায় — বট কখনো থেমে যাবে না।"""
+
+    _PREMIUM_ENDPOINTS = {
+        "sendMessage": "text", "editMessageText": "text",
+        "sendDocument": "caption", "sendPhoto": "caption", "sendVideo": "caption",
+        "sendAudio": "caption", "editMessageCaption": "caption",
+    }
+
+    async def _post(self, endpoint, data=None, *args, **kwargs):
+        try:
+            field = self._PREMIUM_ENDPOINTS.get(endpoint)
+            if field and data:
+                txt = data.get(field)
+                if isinstance(txt, str) and txt and not data.get("entities") and not data.get("caption_entities"):
+                    pm = data.get("parse_mode")
+                    pm = getattr(pm, "value", pm)
+                    if pm in (None, "", "HTML"):
+                        data[field] = premium_html(txt, plain=pm in (None, ""))
+                        data["parse_mode"] = "HTML"
+        except Exception:
+            logging.exception("[PREMIUM_BOT] transform failed — sending original")
+        return await super()._post(endpoint, data, *args, **kwargs)
+
 
 
 def ce(key: str, fallback: str) -> str:
     """Return <tg-emoji> HTML if custom emoji ID is configured, else fallback emoji."""
-    eid = CUSTOM_EMOJI_IDS.get(key, "")
+    eid = CUSTOM_EMOJI_IDS.get(key, "") if PREMIUM_ENABLED else ""
     if eid:
         return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
     return fallback
@@ -449,11 +592,11 @@ def ce(key: str, fallback: str) -> str:
 
 def _icon(key: str, text: str):
     """(label, icon_id): Premium emoji থাকলে label-এ আলাদা emoji বসবে না।"""
-    eid = CUSTOM_EMOJI_IDS.get(key, "")
+    eid = slot_id(key)
     if eid:
-        return text, eid
+        return bold_text(text), eid
     fb = FALLBACK_EMOJI.get(key, "")
-    return (f"{fb} {text}" if fb else text), ""
+    return (f"{fb} {bold_text(text)}" if fb else bold_text(text)), ""
 
 
 def ib(key: str, text: str, callback_data: str = None, style: str = "", url: str = None) -> "Btn":
@@ -775,9 +918,10 @@ def _is_emoji_error(e: Exception) -> bool:
 
 
 def _disable_custom_emoji(reason: str = ""):
+    """Telegram ID reject করলে সাময়িকভাবে সব Premium emoji বন্ধ (সেভ করা ডাটা নষ্ট হয় না)।"""
+    global PREMIUM_ENABLED
     logging.warning(f"[CUSTOM_EMOJI] Disabled due to Telegram API error: {reason}")
-    for k in CUSTOM_EMOJI_IDS:
-        CUSTOM_EMOJI_IDS[k] = ""
+    PREMIUM_ENABLED = False
 
 
 async def safe_send(send_fn, text: str, **kw):
@@ -849,7 +993,9 @@ def build_welcome(uid: int, state: str) -> str:
             parts.append("📝 নিচের <b>Request Access</b> বাটনে চাপুন 👇\n")
 
     parts.append("━━━━━━━━━━━━━━━━━━━━━━\n")
-    parts.append(f"👤 <b>User</b> : {user_tag(uid, u)}\n🆔 <b>ID</b> : <code>{uid}</code>")
+    parts.append(
+        f"<blockquote>👤 <b>User</b> : {user_tag(uid, u)}\n🆔 <b>ID</b> : <code>{uid}</code></blockquote>"
+    )
     return "".join(parts)
 
 
@@ -900,11 +1046,13 @@ def request_card(uid: int) -> str:
         key_line += f"📝 <b>Note</b> : {html_escape(note)}\n"
     return (
         "🆕 <b>NEW ACCESS REQUEST</b>\n\n"
+        "<blockquote>"
         f"👤 <b>User</b> : {user_tag(uid, u)}\n"
         f"🆔 <b>ID</b> : <code>{uid}</code>\n"
         f"{key_line}"
         f"⏳ <b>Validity</b> : {fmt_days(u.get('key_days'))}\n"
         f"🕒 <b>Time</b> : {fmt_ts(u.get('requested_at'))}"
+        "</blockquote>"
     )
 
 
@@ -958,10 +1106,12 @@ def plan_text(uid: int) -> str:
     lim = user_limit(uid)
     stats = u.get("stats", {})
     return (
+        "<blockquote>"
         f"📅 <b>Validity</b> : {fmt_left(u.get('expires_at'))}\n"
         f"📊 <b>Account limit</b> : {lim if lim else 'Unlimited'} per join\n"
         f"🔴 <b>Live joins</b> : {stats.get('live_joins', 0)}\n"
         f"🟢 <b>Channel/Group joins</b> : {stats.get('ch_joins', 0)}"
+        "</blockquote>"
     )
 
 
@@ -1140,7 +1290,7 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     global _emoji_warned
     err = ctx.error
     logging.error("Unhandled exception", exc_info=err)
-    if isinstance(err, TelegramError) and _is_emoji_error(err) and any(CUSTOM_EMOJI_IDS.values()):
+    if isinstance(err, TelegramError) and _is_emoji_error(err) and PREMIUM_ENABLED:
         _disable_custom_emoji(str(err))
         if not _emoji_warned:
             _emoji_warned = True
@@ -1149,7 +1299,7 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
                     await ctx.bot.send_message(
                         oid,
                         "⚠️ কোনো Premium Emoji ID ভুল ছিল, তাই সব Premium emoji সাময়িকভাবে বন্ধ "
-                        "করা হয়েছে। bot.py-তে CUSTOM_EMOJI_IDS ঠিক করে আবার deploy করুন।",
+                        "করা হয়েছে। Admin Panel → Emoji Manager থেকে ID ঠিক করে Premium আবার ON করুন।",
                     )
                 except Exception:
                     pass
@@ -1308,7 +1458,7 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     t = (update.message.text or "").strip()
-    upper = t.upper()
+    upper = _norm(t)
     state = access_state(user.id)
 
     # Access নেই → Key গেট
@@ -3183,9 +3333,11 @@ def panel_text() -> str:
     s = SETTINGS
     return (
         f"{ce('crown', '👑')} <b>ADMIN PANEL</b>\n\n"
+        "<blockquote>"
         f"👥 <b>Users</b> : {c['total']}  ✅ {c['approved']}  ⏳ {c['pending']}  🚫 {c['blocked']}\n"
         f"🗝️ <b>Keys</b> : {ks.count('active')} active / {len(ks)} total\n"
-        f"📱 <b>Accounts</b> : {len(load_accounts())}   🟢 <b>Live now</b> : {len(live_state)}\n\n"
+        f"📱 <b>Accounts</b> : {len(load_accounts())}   🟢 <b>Live now</b> : {len(live_state)}"
+        "</blockquote>\n"
         f"🔑 Key <b>{_on(s['key_required'])}</b> • ✅ Approval <b>{_on(s['approval_required'])}</b> "
         f"• 🛠️ Maintenance <b>{_on(s['maintenance'])}</b>"
     )
@@ -3206,6 +3358,7 @@ def panel_kb() -> InlineKeyboardMarkup:
          ib("live_sessions", "Live Sessions", "ap:live", style="primary")],
         [ib("admins", "Admins", "ap:admins", style="primary"),
          ib("activity", "Activity", "ap:act", style="primary")],
+        [ib("emoji_mgr", "Emoji Manager", "ap:em", style="success")],
         [ib("backup", "Backup", "ap:backup", style="primary"),
          ib("cleanup", "Cleanup", "ap:clean", style="primary")],
         [ib("refresh", "Refresh", "ap:home", style="success"),
@@ -3470,7 +3623,7 @@ def user_card(uid: int, notice: str = "") -> str:
     head = f"{notice}\n\n" if notice else ""
     code = u.get("key")
     return (
-        f"{head}👤 <b>USER PROFILE</b>\n\n"
+        f"{head}👤 <b>USER PROFILE</b>\n\n<blockquote>"
         f"👤 {user_tag(uid, u)}\n"
         f"🆔 <code>{uid}</code>\n"
         f"📌 <b>Status</b> : {STATUS_ICON.get(st, '•')} {st.upper()}\n"
@@ -3481,6 +3634,7 @@ def user_card(uid: int, notice: str = "") -> str:
         f"✅ <b>Approved</b> : {fmt_ts(u.get('approved_at'))}\n"
         f"🕒 <b>First seen</b> : {fmt_ts(u.get('first_seen'))}\n"
         f"🕒 <b>Last seen</b> : {fmt_ts(u.get('last_seen'))}"
+        "</blockquote>"
     )
 
 
@@ -3656,6 +3810,292 @@ async def _ap_user_del_yes(q, ctx, a):
 async def _ap_find(q, ctx, a):
     ctx.user_data["await"] = {"t": "find"}
     await q.message.reply_text("🔎 ইউজারের ID / @username / নাম / Key লিখুন\n\nবাতিল: /cancel")
+
+
+# ── 💎 EMOJI MANAGER (Admin Panel → Emoji Manager) ────────────────────────────
+# কোড না ছুঁয়ে বটের ভিতর থেকেই সব emoji-র জায়গায় Premium emoji বসানো যায়।
+# ডাটা DATA_DIR/emoji.json-এ সেভ হয় এবং সঙ্গে সঙ্গে (real-time) কাজ করে।
+EM_PER_PAGE = {"m": 20, "s": 12}
+_EMOJI_CACHE = None
+
+
+def _collect_emojis() -> list:
+    """বটের সোর্স-কোড স্ক্যান করে যতগুলো emoji ব্যবহার হয় সব (বেশি ব্যবহৃত আগে)।"""
+    global _EMOJI_CACHE
+    if _EMOJI_CACHE is not None:
+        return _EMOJI_CACHE
+    try:
+        with open(__file__, encoding="utf-8") as f:
+            src = f.read()
+    except Exception:
+        src = ""
+    counts, first = {}, {}
+    for m in EMOJI_RE.finditer(src):
+        k = _ekey(m.group(0))
+        counts[k] = counts.get(k, 0) + 1
+        first.setdefault(k, m.group(0))
+    for v in FALLBACK_EMOJI.values():
+        k = _ekey(v)
+        counts.setdefault(k, 0)
+        first.setdefault(k, v)
+    ordered = sorted(counts, key=lambda k: -counts[k])
+    _EMOJI_CACHE = [first[k] for k in ordered]
+    return _EMOJI_CACHE
+
+
+def _em_items(kind: str) -> list:
+    return _collect_emojis() if kind == "m" else list(CUSTOM_EMOJI_IDS.keys())
+
+
+def _em_get(kind: str, key: str) -> str:
+    return EMOJI_MAP.get(_ekey(key), "") if kind == "m" else CUSTOM_EMOJI_IDS.get(key, "")
+
+
+def _em_set(kind: str, key: str, eid: str):
+    if kind == "m":
+        EMOJI_MAP[_ekey(key)] = eid
+    else:
+        CUSTOM_EMOJI_IDS[key] = eid
+        SLOT_OVERRIDES[key] = eid
+
+
+def _em_clear(kind: str, key: str):
+    if kind == "m":
+        EMOJI_MAP.pop(_ekey(key), None)
+    else:
+        CUSTOM_EMOJI_IDS[key] = ""
+        SLOT_OVERRIDES[key] = ""
+
+
+def _em_disp(kind: str, key: str) -> str:
+    """ইউজারকে দেখানোর নাম: emoji নিজেই, অথবা স্লটের নাম।"""
+    if kind == "m":
+        return key
+    return f"{FALLBACK_EMOJI.get(key, '•')} <code>{key}</code>"
+
+
+def _em_preview(kind: str, key: str) -> str:
+    eid = _em_get(kind, key)
+    if not eid:
+        return "—"
+    base = key if kind == "m" else FALLBACK_EMOJI.get(key, "⭐")
+    return f'<tg-emoji emoji-id="{eid}">{base}</tg-emoji>'
+
+
+def _em_counts():
+    m_all = _collect_emojis()
+    s_all = list(CUSTOM_EMOJI_IDS.keys())
+    m_set = sum(1 for e in m_all if _em_get("m", e))
+    s_set = sum(1 for k in s_all if _em_get("s", k))
+    return m_set, len(m_all), s_set, len(s_all)
+
+
+def em_home_text() -> str:
+    m_set, m_all, s_set, s_all = _em_counts()
+    return (
+        f"{ce('bolt', '⚡')} <b>EMOJI MANAGER</b>\n\n"
+        "<blockquote>"
+        f"💎 <b>Premium</b> : {_on(PREMIUM_ENABLED)}\n"
+        f"💬 <b>Message emojis set</b> : {m_set} / {m_all}\n"
+        f"🔘 <b>Button slots set</b> : {s_set} / {s_all}"
+        "</blockquote>\n\n"
+        "<b>কীভাবে ব্যবহার করবেন</b>\n"
+        "1️⃣ একটা তালিকা খুলুন\n"
+        "2️⃣ যে emoji-র জায়গায় Premium বসাতে চান তাতে চাপুন\n"
+        "3️⃣ তারপর একটি Premium emoji পাঠান — সঙ্গে সঙ্গে সেভ ও চালু\n\n"
+        "💬 <b>All Emojis</b> = বটের সব মেসেজ ও বাটনের সাধারণ emoji (যেমন ✅ ➡ Premium)\n"
+        "🔘 <b>Button Slots</b> = আলাদা আলাদা বাটনের জন্য নিজস্ব Premium emoji"
+    )
+
+
+def em_home_kb() -> InlineKeyboardMarkup:
+    m_set, m_all, s_set, s_all = _em_counts()
+    return InlineKeyboardMarkup([
+        [ib("emoji_mgr", f"All Emojis ({m_set}/{m_all})", "ap:eml:m:0", style="success")],
+        [ib("settings", f"Button Slots ({s_set}/{s_all})", "ap:eml:s:0", style="primary")],
+        [ib("toggle_on" if PREMIUM_ENABLED else "toggle_off", f"Premium: {_on(PREMIUM_ENABLED)}",
+            "ap:emt", style="success" if PREMIUM_ENABLED else "danger")],
+        [ib("refresh", "Reset All", "ap:emr", style="danger")],
+        _back_row(),
+    ])
+
+
+async def _ap_em(q, ctx, a):
+    ctx.user_data.pop("await", None)
+    await _ap_edit(q, em_home_text(), em_home_kb())
+
+
+def _em_list_view(kind: str, page: int):
+    items = _em_items(kind)
+    size = EM_PER_PAGE[kind]
+    pages = max(1, (len(items) + size - 1) // size)
+    page = max(0, min(page, pages - 1))
+    chunk = items[page * size:(page + 1) * size]
+
+    title = "💬 ALL EMOJIS" if kind == "m" else "🔘 BUTTON SLOTS"
+    lines = []
+    for it in chunk:
+        eid = _em_get(kind, it)
+        lines.append(f"{_em_disp(kind, it)}  →  " + (f"{_em_preview(kind, it)} <code>{eid}</code>" if eid else "—"))
+    text = (
+        f"<b>{title}</b>  ({page + 1}/{pages})\n\n"
+        "<blockquote expandable>" + "\n".join(lines) + "</blockquote>\n\n"
+        "👇 যেটায় Premium emoji বসাতে চান সেটায় চাপুন (✓ = সেট আছে)"
+    )
+    rows, row = [], []
+    for it in chunk:
+        mark = "✓" if _em_get(kind, it) else ""
+        label = f"{it}{mark}" if kind == "m" else f"{FALLBACK_EMOJI.get(it, '•')} {it}{mark}"
+        row.append(Btn(label, callback_data=f"ap:emp:{kind}:{it}"))
+        if len(row) == (5 if kind == "m" else 2):
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(_pager_row(f"ap:eml:{kind}", page, pages))
+    rows.append(_back_row("ap:em"))
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _ap_em_list(q, ctx, a):
+    ctx.user_data.pop("await", None)
+    kind = a[0] if a and a[0] in ("m", "s") else "m"
+    page = int(a[1]) if len(a) > 1 else 0
+    text, kb = _em_list_view(kind, page)
+    await _ap_edit(q, text, kb)
+
+
+def _em_prompt_text(kind: str, key: str, header: str = "") -> str:
+    cur = _em_get(kind, key)
+    return (
+        f"{header}💎 <b>SET PREMIUM EMOJI</b>\n\n"
+        f"<blockquote>🎯 <b>এখন সেট হচ্ছে</b> : {_em_disp(kind, key)}\n"
+        f"📌 <b>বর্তমান</b> : {_em_preview(kind, key)}</blockquote>\n\n"
+        "👉 এখন একটি <b>Premium emoji</b> পাঠান — সঙ্গে সঙ্গে সেভ হবে।\n"
+        "<i>একসাথে অনেকগুলো পাঠালে এখান থেকে ক্রমানুসারে পরের গুলোতেও বসে যাবে।</i>\n\n"
+        "বাতিল: /cancel"
+    )
+
+
+def _em_prompt_kb(kind: str, key: str) -> InlineKeyboardMarkup:
+    items = _em_items(kind)
+    page = (items.index(key) // EM_PER_PAGE[kind]) if key in items else 0
+    return InlineKeyboardMarkup([
+        [ib("skip", "Skip", f"ap:emn:{kind}:{key}", style="primary"),
+         ib("delete", "Clear", f"ap:emc:{kind}:{key}", style="danger")],
+        [ib("all_keys", "List", f"ap:eml:{kind}:{page}", style="primary")],
+    ])
+
+
+async def _ap_em_pick(q, ctx, a):
+    kind, key = a[0], ":".join(a[1:])
+    if key not in _em_items(kind):
+        return "⚠️ Not found"
+    ctx.user_data["await"] = {"t": "emoji", "kind": kind, "key": key}
+    await _ap_edit(q, _em_prompt_text(kind, key), _em_prompt_kb(kind, key))
+
+
+async def _ap_em_clear(q, ctx, a):
+    kind, key = a[0], ":".join(a[1:])
+    _em_clear(kind, key)
+    save_emoji()
+    ctx.user_data["await"] = {"t": "emoji", "kind": kind, "key": key}
+    await _ap_edit(q, _em_prompt_text(kind, key, "🧹 <b>Cleared</b>\n\n"), _em_prompt_kb(kind, key))
+    return "🧹 Cleared"
+
+
+async def _ap_em_next(q, ctx, a):
+    kind, key = a[0], ":".join(a[1:])
+    items = _em_items(kind)
+    if key not in items:
+        return "⚠️ Not found"
+    i = items.index(key) + 1
+    if i >= len(items):
+        ctx.user_data.pop("await", None)
+        await _ap_edit(q, "✅ <b>সব শেষ!</b>", InlineKeyboardMarkup([_back_row("ap:em")]))
+        return
+    nk = items[i]
+    ctx.user_data["await"] = {"t": "emoji", "kind": kind, "key": nk}
+    await _ap_edit(q, _em_prompt_text(kind, nk), _em_prompt_kb(kind, nk))
+
+
+async def _ap_em_toggle(q, ctx, a):
+    global PREMIUM_ENABLED
+    PREMIUM_ENABLED = not PREMIUM_ENABLED
+    save_emoji()
+    log_event(f"💎 premium emoji → {_on(PREMIUM_ENABLED)} by {q.from_user.id}")
+    await _ap_edit(q, em_home_text(), em_home_kb())
+    return f"Premium: {_on(PREMIUM_ENABLED)}"
+
+
+async def _ap_em_reset(q, ctx, a):
+    await _ap_edit(
+        q, "⚠️ <b>CONFIRM RESET</b>\n\nঅ্যাডমিন প্যানেল থেকে সেট করা সব Premium emoji মুছে ফেলবেন?\n"
+           "(কোডে বসানো ডিফল্ট ID ফিরে আসবে)",
+        InlineKeyboardMarkup([[
+            ib("confirm", "Yes, Reset", "ap:emry", style="danger"),
+            ib("cancel", "Cancel", "ap:em", style="success"),
+        ]]),
+    )
+
+
+async def _ap_em_reset_yes(q, ctx, a):
+    EMOJI_MAP.clear()
+    SLOT_OVERRIDES.clear()
+    for k in CUSTOM_EMOJI_IDS:
+        CUSTOM_EMOJI_IDS[k] = CODE_EMOJI_DEFAULTS.get(k, "")
+    save_emoji()
+    log_event(f"💎 emoji settings reset by {q.from_user.id}")
+    await _ap_edit(q, em_home_text(), em_home_kb())
+    return "🧹 Reset done"
+
+
+async def em_handle_input(msg, ctx, aw, user_id: int):
+    """Admin Premium emoji পাঠালে এখানে আসে (pre_input থেকে)।"""
+    ents = list(msg.entities or []) + list(getattr(msg, "caption_entities", None) or [])
+    ids = [e.custom_emoji_id for e in ents
+           if getattr(e, "type", "") == "custom_emoji" and getattr(e, "custom_emoji_id", None)]
+    kind, key = aw["kind"], aw["key"]
+    if not ids:
+        ctx.user_data["await"] = aw
+        await safe_send(
+            msg.reply_text,
+            "⚠️ <b>এটা Premium emoji নয়।</b>\nএকটি Premium emoji পাঠান (বা /cancel)।",
+            reply_markup=_em_prompt_kb(kind, key),
+        )
+        return
+    items = _em_items(kind)
+    if key not in items:
+        return
+    idx = items.index(key)
+    saved = []
+    for off, eid in enumerate(ids):
+        if idx + off >= len(items):
+            break
+        k = items[idx + off]
+        _em_set(kind, k, eid)
+        saved.append(k)
+    save_emoji()
+    log_event(f"💎 {len(saved)} premium emoji saved by {user_id}")
+
+    done = "\n".join(f"{_em_disp(kind, k)}  →  {_em_preview(kind, k)}" for k in saved[:12])
+    header = f"✅ <b>SAVED ({len(saved)})</b>\n<blockquote>{done}</blockquote>\n\n"
+
+    nxt = idx + len(saved)
+    if nxt < len(items):
+        nk = items[nxt]
+        ctx.user_data["await"] = {"t": "emoji", "kind": kind, "key": nk}
+        await safe_send(msg.reply_text, _em_prompt_text(kind, nk, header), reply_markup=_em_prompt_kb(kind, nk))
+    else:
+        await safe_send(
+            msg.reply_text, header + "🎉 <b>সব emoji শেষ!</b>",
+            reply_markup=InlineKeyboardMarkup([_back_row("ap:em")]),
+        )
+
+    # বাটনের emoji বদলালে নিচের কিবোর্ডও সঙ্গে সঙ্গে নতুন করে পাঠাই
+    btn_emojis = {_ekey(v) for v in FALLBACK_EMOJI.values()}
+    if kind == "s" or any(_ekey(k) in btn_emojis for k in saved):
+        await msg.reply_text("🔄 Keyboard updated", reply_markup=main_kb(user_id))
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -3983,6 +4423,8 @@ AP_ROUTES = {
     "bc": _ap_bc, "bca": _ap_bc_aud, "bcgo": _ap_bc_go, "bcx": _ap_bc_cancel,
     "stats": _ap_stats, "act": _ap_activity, "live": _ap_live, "liveleave": _ap_live_leave,
     "admins": _ap_admins, "addadm": _ap_add_admin, "backup": _ap_backup, "clean": _ap_cleanup,
+    "em": _ap_em, "eml": _ap_em_list, "emp": _ap_em_pick, "emc": _ap_em_clear, "emn": _ap_em_next,
+    "emt": _ap_em_toggle, "emr": _ap_em_reset, "emry": _ap_em_reset_yes,
 }
 
 
@@ -4133,6 +4575,9 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 await msg.reply_text(f"❌ পাঠানো যায়নি: {e}")
 
+        elif kind == "emoji":
+            await em_handle_input(msg, ctx, aw, user.id)
+
         elif kind == "knote":
             kg = _kg(ctx)
             kg["note"] = text[:60]
@@ -4215,7 +4660,9 @@ async def main():
     await start_health_server()
 
     # concurrent_updates: একজনের লম্বা Join চলার সময় অন্য ইউজার/Admin-এর বাটন আটকে থাকবে না
-    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+    if not hasattr(ExtBot, "_post"):
+        logging.warning("PTB internal _post পাওয়া যায়নি — অটো BOLD/Premium বন্ধ থাকবে (বট স্বাভাবিক চলবে)")
+    app = Application.builder().bot(PremiumBot(BOT_TOKEN)).concurrent_updates(True).build()
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", cmd_start)],
         states={
