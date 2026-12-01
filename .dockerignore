@@ -1,0 +1,10 @@
+.git
+.env
+__pycache__
+*.pyc
+*.session
+accounts.json
+users.json
+keys.json
+settings.json
+activity.json

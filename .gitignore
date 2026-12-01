@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+*.session
+accounts.json
+admins.json
+users.json
+keys.json
+settings.json
+activity.json
+silence.wav
