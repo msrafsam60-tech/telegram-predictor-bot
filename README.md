@@ -1,62 +1,60 @@
-# 🤖 BA VC JOINER — Railway Edition
+# 🤖 FS VC JOINER — Railway Edition
 
-Telegram Live VC & Channel Joiner Bot — এখন **Access Key + Approval + Admin Panel** সহ।
+Telegram Live VC joiner with **approval-first access**, **personal accounts**, **shared pool via Access Key**,
+**Command Center dashboard**, **SEND REACT**, **QR / Session-String login**, a full **Admin Panel** and an
+in-bot **Emoji Manager**. Every bot message is English, bold and card-styled.
 
-## ✨ নতুন যা যা আছে
-- 🔑 **Access Key গেট** — `/start` চাপলে বড় Welcome মেসেজ আসে, **একদম নিচে ইউজারের Username**, আর Key চায়
-- ✅ **Approval সিস্টেম** — Key দিলে Admin/Owner-এর কাছে ✅ Approve / ❌ Reject / 🚫 Block কার্ড যায়
-- 👑 **Admin Panel** (`ADMIN PANEL` বাটন বা `/panel`):
-  Generate Key • All Keys • Pending • All Users • Blocked • Find User • Broadcast • Stats •
-  Settings (Key/Approval/Maintenance ON-OFF, Welcome মেসেজ এডিট, Support, Default Limit) •
-  Live Sessions • Admins • Activity • Backup • Cleanup
-- ⚡ Key-তে: মেয়াদ (1/7/30/90 দিন/Lifetime), কতজন ব্যবহার করবে, Account limit, Skip-approval, Note
-- ⏳ ইউজার ম্যানেজ: মেয়াদ বাড়ানো, Revoke, Block, Account limit, সরাসরি মেসেজ
-- 💎 **প্রতিটি বাটনে Premium Emoji** — `bot.py`-এর `CUSTOM_EMOJI_IDS`-এ quote-এর ভিতর ID বসান
-- 🔒 সাধারণ ইউজার শুধু `JOIN LIVE`, `JOIN CH/GRP`, `MY PLAN`, `SUPPORT` দেখে; Account/Admin/Import/Export শুধু Owner/Admin-এর
-
-## 🚀 Railway-তে Deploy
-1. এই ফোল্ডার GitHub-এ **Private repo** হিসেবে আপলোড করুন (`.env` আপলোড করবেন না)
-2. Railway → **New Project → Deploy from GitHub repo** (Dockerfile থাকলে Railway নিজেই সেটা দিয়ে build করে)
-3. **Variables** ট্যাবে দিন: `BOT_TOKEN`, `OWNER_ID`, `API_ID`, `API_HASH`, `DEV_CONTACT`, `DATA_DIR=/data`
-4. **Volume** যোগ করুন (Service → Settings/Right-click → Volume), Mount Path: `/data`
-   > Volume না দিলে প্রতিটি redeploy-তে accounts/users/keys মুছে যাবে!
-5. Deploy → Logs-এ `✅ BA VC JOINER Bot is running!` দেখলে চালু
-
-### Render থেকে মাইগ্রেশন
-1. **Render-এ** বটে `📤 BOT EXPORT` চেপে accounts `.json` ফাইল নামিয়ে রাখুন
-2. **Render সার্ভিস Stop/Delete করুন** (একই token/session দুই জায়গায় চললে conflict ও AuthKeyDuplicated হয়)
-3. Railway-তে Deploy হলে বটে `📥 BOT IMPORT` দিয়ে ফাইলটি দিন
-4. Render-এর cron-job.org জব বন্ধ করুন — Railway-তে দরকার নেই
-
-## 💎 Premium Emoji বসানোর নিয়ম
-1. বটে `/emojiid` লিখে স্পেস দিয়ে Premium emoji পাঠান → ID পাবেন
-2. `bot.py` খুলে `CUSTOM_EMOJI_IDS` এ বসান:
-   ```python
-   "join_live": "5368324170671202286",
-   "approve":   "5373123633415723713",
-   ```
-3. ফাঁকা `""` থাকলে সাধারণ emoji দেখাবে। ID ভুল হলে বট নিজেই সব Premium emoji বন্ধ করে চলতে থাকবে।
-4. বিকল্প: Railway Variable `EMOJI_JOIN_LIVE=...` (কোডের চেয়ে অগ্রাধিকার)।
-5. দরকার: বট ওনারের Telegram Premium।
-
-Welcome মেসেজেও Premium emoji চাইলে: Admin Panel → Settings → Welcome Msg → Premium emoji সহ মেসেজ পাঠান।
-
-## 🧭 কমান্ড
-```
-/start            মেইন মেনু / Access Key গেট
-/panel            Admin Panel
-/genkey 30 1 5 Rahim   → ৩০ দিন, ১ বার ব্যবহার, ৫টা key, নোট
-/approve id  /block id  /unblock id
-/add id  /rm id  /admins   (Owner)
-/raise  /leave  /cancel  /emojiid
-```
-
-## ⚙️ Settings (Admin Panel → Settings)
-| Toggle | কাজ |
+## 👥 How access works
+| Who | What they get |
 |---|---|
-| Access Key | OFF করলে Key ছাড়াই `Request Access` বাটনে রিকোয়েস্ট |
-| Approval | OFF করলে Key দিলেই সরাসরি Access |
-| Maintenance | ON করলে ইউজাররা "Server work in progress" দেখে |
-| Notify Admins | নতুন রিকোয়েস্টে Owner/Admin-কে কার্ড পাঠানো |
+| **New user** | `/start` → request goes to the admins → **Approve / Reject** |
+| **Approved user (Member)** | Adds **their own accounts** (ADD ACCOUNT) and runs them (JOIN LIVE, JOIN CH/GRP, SEND REACT…) |
+| **User with an Access Key (Premium)** | Unlocks the **admin's shared account pool**. `SWITCH ACCESS` toggles *personal ⇄ shared* |
+| **Owner / Admin** | Everything + ADMIN PANEL. Accounts they add form the shared pool |
 
-দুটোই OFF করলে `/start` চাপলেই সবাই Access পাবে।
+User keyboard: `JOIN LIVE · JOIN CH/GRP · ADD ACCOUNT · ALL ACCOUNT · LEAVE LIVE · SEND REACT · DASHBOARD · ACCESS KEY`
+Admin keyboard: same, with `ADMIN PANEL` instead of `ACCESS KEY`, plus `BOT IMPORT · BOT EXPORT`.
+
+## 📲 Login codes (fixed)
+Phone login now works like the reference bot: numbers are normalised (`01712345678`, `+88001…`, Bangla digits…),
+the client looks like a real phone, and if Telegram picks a delivery type a bot can never receive (app-only
+verification / email setup) the bot **automatically asks for the next one (SMS / call)**. If you type no code for
+~1 minute it escalates by itself (app → SMS → call), `/resend` or the Resend button also work, and the screen always
+shows *where* the code was sent. **QR Login** and **Session String** need no code at all.
+
+## 🛰️ Dashboard (Command Center)
+Fleet · Voice Ops (hand raise / leave) · Health (session check) · Activity · Alerts · Live Monitor · Refresh —
+with 24h incident sparkline (auto-rejoin, auto-mute, flood waits, dead sessions).
+
+## 👑 Admin Panel
+Generate Key · All Keys · Pending · All Users · Blocked · Find User · Broadcast · Stats · Settings ·
+Live Sessions · Admins · Activity · Emoji Manager · Backup · Cleanup, plus: Quick Key (7d/30d/Lifetime), User Accounts,
+Top Users, Pool Health (+remove dead), Server Info, Export/Import Accounts, Approve All, Users CSV, Free Memory, Clear Incidents.
+Per user: Approve/Reject, **Shared +7d/+30d/♾**, Revoke Shared, Revoke Access, Block, Set Limit, Message, Delete.
+Settings: Approval ON/OFF, Maintenance ON/OFF (+ text), Notify Admins, Welcome message, Support contact,
+Shared per-join limit, **Max accounts per user**.
+Access Key = shared-pool access for N days (or lifetime), N uses, optional per-join account limit, note.
+
+## 💎 Premium emoji (no code editing)
+**Admin Panel → Emoji Manager → All Emojis** → tap an emoji → send a Premium emoji → saved instantly.
+*Button Slots* gives every button its own emoji. Stored in `DATA_DIR/emoji.json`.
+(Bot owner needs Telegram Premium, or the bot needs Fragment usernames.)
+
+## 🚀 Deploy on Railway
+1. Push this folder to a **private** GitHub repo (never upload `.env`).
+2. Railway → **New Project → Deploy from GitHub repo** (the `Dockerfile` is used automatically).
+3. **Variables**: `BOT_TOKEN`, `OWNER_ID` (comma-separate several owners), `API_ID`, `API_HASH`,
+   `DEV_CONTACT` (optional), `DATA_DIR=/data`
+4. Add a **Volume** mounted at `/data` (otherwise accounts/users/keys are lost on every redeploy).
+5. Deploy → logs should show `✅ FS VC JOINER Bot is running!`
+
+### Moving from Render
+Export accounts on Render (old bot) → **stop the Render service** (two copies of the same token/sessions conflict)
+→ deploy on Railway → admin: ADD ACCOUNT → **IMPORT FILE**. Old accounts without an owner automatically
+become the shared pool.
+
+## 🧭 Commands
+```
+/start   /cancel   /panel   /genkey 30 1 5 Rahim   /approve id   /block id   /unblock id
+/add id  /rm id    /admins  /raise   /leave   /emojiid
+```
