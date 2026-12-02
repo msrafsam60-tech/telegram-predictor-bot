@@ -149,6 +149,9 @@ SETTINGS_FILE      = dpath("settings.json")
 ACTIVITY_FILE      = dpath("activity.json")
 PORT               = _env_int("PORT", 8080)
 KEEPALIVE_INTERVAL = float(_env("KEEPALIVE_INTERVAL", "4") or 4)
+# How often EVERY saved account (not just ones in a live call) is pinged and
+# reconnected automatically if it dropped. Lower = faster recovery, more Telegram calls.
+SUPERVISOR_INTERVAL = float(_env("SUPERVISOR_INTERVAL", "25") or 25)
 
 BD_TZ = timezone(timedelta(hours=6))
 
@@ -2573,12 +2576,22 @@ async def show_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     lines = []
     for i, (ph, info) in enumerate(accs.items(), 1):
-        status = " 🟢 <i>(in call)</i>" if ph in live_state else ""
-        lines.append(f"<b>#{i}</b> {html_escape(info.get('name', ph))}{status}\n"
+        if ph in live_state:
+            icon, status = "🟢", "in call"
+        elif ph in HEALTH_CACHE and not HEALTH_CACHE[ph]["ok"]:
+            icon, status = "🔴", "dead session"
+        elif ph in active_clients:
+            icon, status = "🔵", "connected"
+        else:
+            icon, status = "⚪", "idle"
+        lines.append(f"{icon} <b>#{i}</b> {html_escape(info.get('name', ph))} — <i>{status}</i>\n"
                      f"     📱 <code>{html_escape(ph)}</code>")
-    body = tree([("Total", str(len(accs)))]) + "\n" + "\n".join(lines[:40])
+    body = tree([("Total", str(len(accs))),
+                ("Connected", str(sum(1 for p in accs if p in active_clients))),
+                ("In call", str(sum(1 for p in accs if p in live_state)))]) + "\n" + "\n".join(lines[:40])
     if len(lines) > 40:
         body += f"\n… and {len(lines) - 40} more"
+    body += "\n\n🟢 in call · 🔵 connected · ⚪ idle · 🔴 dead session"
     buttons = [[ib("remove", f"Remove {ph}", f"remove:{ph}", style="danger")] for ph in list(accs)[:20]]
     buttons.append([ib("export", "Export", "acc:export", style="primary"),
                     ib("remove", "Remove All", "remove_all", style="danger")])
@@ -4126,6 +4139,83 @@ def _stop_watchdog(phone: str):
     task = watchdog_tasks.pop(phone, None)
     if task and not task.done():
         task.cancel()
+
+
+# ─── GLOBAL KEEP-ALIVE SUPERVISOR (every saved account, all the time) ──────────
+# This is separate from _watchdog_loop above: that one only runs while an account is
+# sitting in a live voice chat. This one runs FOREVER for every saved account, whether
+# it's in a call or not, so an account that merely dropped its connection (network
+# hiccup, Telegram restart, idle timeout) is put back online automatically — nobody
+# has to open the bot and press anything.
+#
+# Honest limit: this can only fix a CONNECTION that dropped. It cannot bring back a
+# session Telegram itself revoked (logged out from the phone, "terminate all sessions",
+# password changed, or the account banned) — no bot can do that; that account will show
+# 🔴 dead session and has to be logged in again with ADD ACCOUNT.
+_SUPERVISOR_FAILS: dict = {}   # phone -> consecutive reconnect failures (for backoff + incident text)
+
+
+async def _supervisor_check_one(phone: str, info: dict):
+    try:
+        await get_client(phone, info.get("session", ""))
+        if HEALTH_CACHE.get(phone, {}).get("ok") is False:
+            _incident("recovered", phone, "back online")
+        HEALTH_CACHE[phone] = {"ok": True, "ts": time.time(), "err": ""}
+        _SUPERVISOR_FAILS.pop(phone, None)
+    except asyncio.CancelledError:
+        raise
+    except RuntimeError as e:
+        # session genuinely dead (logged out / revoked / banned) — reconnecting can't fix this
+        was_ok = HEALTH_CACHE.get(phone, {}).get("ok", True)
+        HEALTH_CACHE[phone] = {"ok": False, "ts": time.time(), "err": "dead_session"}
+        if was_ok:
+            _incident("dead", phone, str(e)[:120])
+    except Exception as e:
+        fails = _SUPERVISOR_FAILS.get(phone, 0) + 1
+        _SUPERVISOR_FAILS[phone] = fails
+        if fails in (1, 5) or fails % 20 == 0:
+            _incident("supervisor_retry", phone, f"{type(e).__name__} (attempt {fails})")
+
+
+async def _supervisor_loop():
+    """Runs for the life of the process. One slow/broken account never stops the others,
+    and the loop itself can never die — any surprise exception is logged and it continues."""
+    await asyncio.sleep(5)   # let the bot finish starting up first
+    while True:
+        try:
+            accs = load_accounts()
+            for phone, info in list(accs.items()):
+                try:
+                    await _supervisor_check_one(phone, info)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logging.exception(f"[SUPERVISOR] unexpected failure checking {phone}")
+                await asyncio.sleep(0.4)   # small gap between accounts so Telegram is never hit all at once
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("[SUPERVISOR] cycle crashed — retrying anyway")
+        await asyncio.sleep(SUPERVISOR_INTERVAL)
+
+
+def _start_global_supervisor():
+    """Guarded launcher: if _supervisor_loop ever exits unexpectedly, restart it instead of
+    silently leaving every account unmonitored."""
+    async def _guard():
+        delay = 5
+        while True:
+            try:
+                logging.info(f"[SUPERVISOR] started (every {SUPERVISOR_INTERVAL:.0f}s)")
+                await _supervisor_loop()
+                raise RuntimeError("supervisor loop returned unexpectedly")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception("[SUPERVISOR] guard: restarting after crash")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 120)
+    return asyncio.create_task(_guard())
 
 
 async def _do_hand_raise(chat_id: int, accs: dict) -> tuple:
@@ -6140,6 +6230,7 @@ async def main():
         await asyncio.sleep(1)
         await app.start()
         await load_owner_names(app.bot)
+        _start_global_supervisor()   # keeps every saved account connected, forever, automatically
         await app.updater.start_polling(
             drop_pending_updates=True,
             allowed_updates=Update.ALL_TYPES,
