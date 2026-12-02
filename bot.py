@@ -36,14 +36,14 @@ from telethon.errors import (
 from telethon.tl.functions.auth import ResendCodeRequest, CancelCodeRequest
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import (
-    CheckChatInviteRequest, ImportChatInviteRequest, GetFullChatRequest
+    CheckChatInviteRequest, ImportChatInviteRequest, GetFullChatRequest, SendReactionRequest
 )
 from telethon.tl.functions.phone import (
     LeaveGroupCallRequest, EditGroupCallParticipantRequest
 )
 from telethon.tl.types import (
     InputPeerSelf, UpdateGroupCallParticipants,
-    Channel, Chat as TelegramChat
+    Channel, Chat as TelegramChat, ReactionEmoji, PeerChannel, PeerChat
 )
 
 from pytgcalls import PyTgCalls
@@ -93,7 +93,6 @@ logging.basicConfig(
 )
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
-# সব secret শুধু Railway Variables থেকে আসবে — কোডে কখনো token/hash বসাবেন না।
 def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name, default) or "").strip()
 
@@ -115,12 +114,12 @@ def _parse_ids(raw: str) -> list:
 
 
 BOT_TOKEN   = _env("BOT_TOKEN")
-OWNER_LIST  = _parse_ids(_env("OWNER_ID"))          # একাধিক Owner: 111,222
+OWNER_LIST  = _parse_ids(_env("OWNER_ID"))
 OWNER_IDS   = set(OWNER_LIST)
 OWNER_ID    = OWNER_LIST[0] if OWNER_LIST else 0
 API_ID      = _env_int("API_ID")
 API_HASH    = _env("API_HASH")
-DEV_CONTACT = _env("DEV_CONTACT")                   # যেমন @yourusername (Support বাটনে দেখাবে)
+DEV_CONTACT = _env("DEV_CONTACT")
 
 # Fail early with a clear message instead of crashing later in Telegram clients.
 _missing = [name for name, value in {
@@ -134,8 +133,6 @@ if _missing:
         "Missing required environment variable(s): " + ", ".join(_missing)
     )
 
-# Railway-তে Volume mount করলে DATA_DIR (অথবা RAILWAY_VOLUME_MOUNT_PATH) এ ডাটা সেভ হবে,
-# তাই redeploy করলেও accounts / users / keys হারাবে না।
 DATA_DIR = _env("DATA_DIR") or _env("RAILWAY_VOLUME_MOUNT_PATH") or "."
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -170,35 +167,21 @@ BD_TZ = timezone(timedelta(hours=6))
 ) = range(10)
 
 # ─── BUTTON LABELS ────────────────────────────────────────────────────────────
-BTN_JOIN_LIVE   = "🔴 JOIN LIVE"
-BTN_JOIN_CH     = "🟢 JOIN CH/GRP"
-BTN_ADD_ACCOUNT = "➕ ADD ACCOUNT"
-BTN_ALL_ACCOUNT = "🗄️ ALL ACCOUNT"
-BTN_ADD_ADMIN   = "➕ ADD ADMIN"
-BTN_ALL_ADMIN   = "🗄️ ALL ADMIN"
-BTN_BOT_IMPORT  = "📥 BOT IMPORT"
-BTN_BOT_EXPORT  = "📤 BOT EXPORT"
-BTN_ADMIN_PANEL = "👑 ADMIN PANEL"
-BTN_MY_PLAN     = "👤 MY PLAN"
-BTN_SUPPORT     = "💬 SUPPORT"
-
 ALL_MENU_KEYWORDS = (
     "JOIN LIVE",
     "JOIN CH/GRP",
     "ADD ACCOUNT",
     "ALL ACCOUNT",
-    "ADD ADMIN",
-    "ALL ADMIN",
-    "BOT IMPORT",
-    "BOT EXPORT",
+    "LEAVE LIVE",
+    "SEND REACT",
+    "DASHBOARD",
+    "ACCESS KEY",
     "ADMIN PANEL",
-    "MY PLAN",
-    "SUPPORT",
 )
 
 
 def _norm(text: str) -> str:
-    """𝗕𝗢𝗟𝗗 unicode বাটন-লেখাকেও সাধারণ ইংরেজি বড় হাতের অক্ষরে নামিয়ে আনে।"""
+    """Normalise 𝗕𝗢𝗟𝗗 unicode button labels back to plain upper-case ASCII."""
     return unicodedata.normalize("NFKC", text or "").upper()
 
 
@@ -215,7 +198,7 @@ def _read_json(path: str, default):
                 return json.load(f)
     except Exception as e:
         logging.error(f"[STORAGE] cannot read {path}: {e}")
-        try:  # নষ্ট ফাইল হারিয়ে না ফেলে পাশে রেখে দিই
+        try:
             os.replace(path, path + ".corrupt")
         except Exception:
             pass
@@ -226,7 +209,7 @@ def _write_json(path: str, data) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)  # atomic — crash হলেও ফাইল নষ্ট হবে না
+    os.replace(tmp, path)
 
 
 def load_accounts():
@@ -253,14 +236,14 @@ def save_admins(ids):
 admins = load_admins()
 
 DEFAULT_SETTINGS = {
-    "key_required": True,        # Start চাপলে Access Key চাইবে
-    "approval_required": True,   # Key দেওয়ার পর Admin Approval লাগবে
-    "maintenance": False,        # চালু থাকলে ইউজাররা বট ব্যবহার করতে পারবে না
+    "approval_required": True,   # /start sends a request to the admins first
+    "maintenance": False,        # users see "server work in progress"
     "maintenance_text": "",
-    "welcome_text": "",          # ফাঁকা = ডিফল্ট বড় Welcome মেসেজ
-    "contact": "",               # Support username (ফাঁকা হলে DEV_CONTACT)
-    "default_limit": 0,          # ইউজার প্রতি একবারে সর্বোচ্চ কয়টা account (0 = আনলিমিটেড)
-    "notify_admins": True,       # নতুন request এলে Admin-দের নোটিফাই
+    "welcome_text": "",          # empty = default welcome message
+    "contact": "",               # support username (falls back to DEV_CONTACT)
+    "default_limit": 0,          # shared mode: max accounts per join (0 = unlimited)
+    "max_user_accounts": 10,     # personal mode: max accounts a user may add (0 = unlimited)
+    "notify_admins": True,       # notify admins about new requests
 }
 
 USERS: dict = _read_json(USERS_FILE, {})
@@ -284,8 +267,8 @@ def save_settings():
     _write_json(SETTINGS_FILE, SETTINGS)
 
 
-def log_event(text: str):
-    ACTIVITY.append({"t": int(time.time()), "e": text})
+def log_event(text: str, uid: int = 0):
+    ACTIVITY.append({"t": int(time.time()), "e": text, "u": uid})
     del ACTIVITY[:-200]
     try:
         _write_json(ACTIVITY_FILE, ACTIVITY)
@@ -337,106 +320,112 @@ live_state      = {}
 
 
 # ─── PREMIUM / CUSTOM EMOJI IDS (Bot API 9.4+ / Telegram Premium) ────────────
-# ╔══════════════════════════════════════════════════════════════════════════╗
-# ║  প্রতিটি বাটনের পাশে Premium Emoji বসাতে নিচের লিস্টে quote ("") এর       ║
-# ║  ভিতর Custom Emoji ID বসিয়ে দিন। ফাঁকা ("") থাকলে সাধারণ emoji দেখাবে।   ║
-# ║                                                                          ║
-# ║  ID পাওয়ার নিয়ম: বটে  /emojiid  লিখে স্পেস দিয়ে Premium emoji পাঠান,    ║
-# ║  অথবা কোনো Premium emoji মেসেজে reply করে /emojiid লিখুন।                ║
-# ║                                                                          ║
-# ║  উদাহরণ:  "join_live": "5368324170671202286",                            ║
-# ║  (বট ওনারের Telegram Premium থাকতে হবে। ID ভুল হলে বট নিজে থেকেই           ║
-# ║   সব Premium emoji বন্ধ করে সাধারণ emoji দিয়ে চলবে।)                     ║
-# ╚══════════════════════════════════════════════════════════════════════════╝
+# You normally do NOT need to edit this file for emoji:
+#   Admin Panel -> Emoji Manager lets you set every emoji from inside the bot.
+# If you prefer the code route, paste a Custom Emoji ID between the quotes below.
+#   * get an ID:  send  /emojiid  followed by a Premium emoji  (or reply to one)
+#   * example:    "join_live": "5368324170671202286",
+#   * empty ("") = normal emoji
+# The bot owner needs Telegram Premium (or the bot needs Fragment usernames).
 CUSTOM_EMOJI_IDS = {
-    # ── মেইন মেনু (নিচের Reply Keyboard) ──────────────────────────────────
-    "join_live":      "",   # 🔴 JOIN LIVE
-    "join_ch":        "",   # 🟢 JOIN CH/GRP
-    "add_account":    "",   # ➕ ADD ACCOUNT
-    "all_account":    "",   # 🗄️ ALL ACCOUNT
-    "add_admin":      "",   # ➕ ADD ADMIN
-    "all_admin":      "",   # 🗄️ ALL ADMIN
-    "bot_import":     "",   # 📥 BOT IMPORT
-    "bot_export":     "",   # 📤 BOT EXPORT
-    "admin_panel":    "",   # 👑 ADMIN PANEL
-    "my_plan":        "",   # 👤 MY PLAN
-    "support":        "",   # 💬 SUPPORT
+    # -- main menu (reply keyboard) --
+    "join_live":      "",   # JOIN LIVE
+    "join_ch":        "",   # JOIN CH/GRP
+    "add_account":    "",   # ADD ACCOUNT
+    "all_account":    "",   # ALL ACCOUNT
+    "leave_live":     "",   # LEAVE LIVE
+    "send_react":     "",   # SEND REACT
+    "dashboard":      "",   # DASHBOARD
+    "access_key":     "",   # ACCESS KEY
+    "admin_panel":    "",   # ADMIN PANEL
 
-    # ── Live কার্ড বাটন ───────────────────────────────────────────────────
-    "hand_raise":     "",   # ✋ Hand Raise All
-    "leave_live":     "",   # 🔴 Leave Live
+    # -- access / add account / live card --
+    "enter_key":      "",   # ENTER ACCESS KEY
+    "switch_access":  "",   # SWITCH ACCESS
+    "add_session":    "",   # ADD BY SESSION STRING
+    "add_phone":      "",   # ADD BY PHONE NUMBER
+    "add_qr":         "",   # ADD BY QR LOGIN
+    "add_import":     "",   # IMPORT FILE
+    "export":         "",   # EXPORT
+    "hand_raise":     "",   # HAND RAISE ALL
 
-    # ── মেসেজের ভিতরের emoji (<tg-emoji>) ──────────────────────────────────
-    "bolt":           "",   # ⚡
-    "cam":            "",   # 🎥
-    "ok":             "",   # ✅
-    "party":          "",   # 🎉
-    "key":            "",   # 🔑
-    "crown":          "",   # 👑
-    "shield":         "",   # 🛡️
-    "lock":           "",   # 🔐
+    # -- dashboard --
+    "fleet":          "",   # FLEET
+    "voice_ops":      "",   # VOICE OPS
+    "health":         "",   # HEALTH
+    "activity":       "",   # ACTIVITY
+    "alerts":         "",   # ALERTS
+    "live_monitor":   "",   # LIVE MONITOR
+    "refresh":        "",   # REFRESH
 
-    # ── Admin Panel বাটন ────────────────────────────────────────────────
-    "gen_key":        "",   # 🔑 Generate Key
-    "all_keys":       "",   # 🗝️ All Keys
-    "pending":        "",   # ⏳ Pending
-    "all_users":      "",   # 👥 All Users
-    "blocked":        "",   # 🚫 Blocked
-    "find_user":      "",   # 🔎 Find User
-    "broadcast":      "",   # 📢 Broadcast
-    "stats":          "",   # 📊 Stats
-    "settings":       "",   # ⚙️ Settings
-    "live_sessions":  "",   # 🟢 Live Sessions
-    "activity":       "",   # 📜 Activity
-    "backup":         "",   # 💾 Backup
-    "cleanup":        "",   # 🧹 Cleanup
-    "refresh":        "",   # 🔄 Refresh
-    "close":          "",   # ✖️ Close
-    "admins":         "",   # 🛡️ Admins
-    "back":           "",   # ⬅️ Back
-    "next":           "",   # ➡️ Next
-    "prev":           "",   # ⬅️ Prev
-    "approve":        "",   # ✅ Approve
-    "reject":         "",   # ❌ Reject
-    "block":          "",   # 🚫 Block
-    "unblock":        "",   # ♻️ Unblock
-    "revoke":         "",   # ⛔ Revoke
-    "profile":        "",   # 👤 Profile
-    "extend":         "",   # ⏳ Extend
-    "limit":          "",   # 📊 Limit
-    "message":        "",   # ✉️ Message
-    "delete":         "",   # 🗑️ Delete
-    "edit":           "",   # ✏️ Edit
-    "toggle_on":      "",   # 🟢 ON
-    "toggle_off":     "",   # 🔴 OFF
-    "generate":       "",   # ✅ Generate
-    "request_access": "",   # 📝 Request Access
-    "send":           "",   # 📤 Send
-    "note":           "",   # 📝 Note
-    "skip":           "",   # ⚡ Skip approval
-    "emoji_mgr":      "",   # 💎 Emoji Manager
+    # -- emoji used inside message text (<tg-emoji>) --
+    "bolt":           "",
+    "cam":            "",
+    "ok":             "",
+    "party":          "",
+    "key":            "",
+    "crown":          "",
+    "shield":         "",
+    "lock":           "",
 
-    # ── সাধারণ বাটন (Add Account / Remove ইত্যাদি) ─────────────────────────
-    "resend":         "",   # 🔄 Resend Code
-    "cancel":         "",   # ❌ Cancel
-    "remove":         "",   # 🗑️ Remove
-    "confirm":        "",   # ✅ Yes
+    # -- admin panel --
+    "gen_key":        "",
+    "all_keys":       "",
+    "pending":        "",
+    "all_users":      "",
+    "blocked":        "",
+    "find_user":      "",
+    "broadcast":      "",
+    "stats":          "",
+    "settings":       "",
+    "live_sessions":  "",
+    "backup":         "",
+    "cleanup":        "",
+    "close":          "",
+    "admins":         "",
+    "back":           "",
+    "next":           "",
+    "prev":           "",
+    "approve":        "",
+    "reject":         "",
+    "block":          "",
+    "unblock":        "",
+    "revoke":         "",
+    "profile":        "",
+    "shared":         "",
+    "limit":          "",
+    "message":        "",
+    "delete":         "",
+    "edit":           "",
+    "toggle_on":      "",
+    "toggle_off":     "",
+    "generate":       "",
+    "request_access": "",
+    "send":           "",
+    "note":           "",
+    "emoji_mgr":      "",
+
+    # -- generic buttons --
+    "resend":         "",
+    "cancel":         "",
+    "remove":         "",
+    "confirm":        "",
 }
 
-# Railway Variable দিয়েও দেওয়া যায়: EMOJI_JOIN_LIVE, EMOJI_ADMIN_PANEL ... (কোডের চেয়ে অগ্রাধিকার পাবে)
+# Railway Variables also work: EMOJI_JOIN_LIVE, EMOJI_ADMIN_PANEL ... (override the code values)
 for _k in list(CUSTOM_EMOJI_IDS):
     _v = _env("EMOJI_" + _k.upper())
     if _v:
         CUSTOM_EMOJI_IDS[_k] = _v
 
-# ── Bot-এর ভিতর থেকে (Admin Panel → Emoji Manager) সেট করা ID এখানে সেভ হয় ────────
+# -- IDs set from inside the bot (Admin Panel -> Emoji Manager) are stored here --
 CODE_EMOJI_DEFAULTS = dict(CUSTOM_EMOJI_IDS)
 EMOJI_FILE = dpath("emoji.json")
 _emoji_state = _read_json(EMOJI_FILE, {})
 if not isinstance(_emoji_state, dict):
     _emoji_state = {}
-SLOT_OVERRIDES: dict = dict(_emoji_state.get("slots") or {})   # বাটন-স্লট → ID
-EMOJI_MAP: dict = dict(_emoji_state.get("map") or {})          # সাধারণ emoji → Premium ID (সব মেসেজে)
+SLOT_OVERRIDES: dict = dict(_emoji_state.get("slots") or {})
+EMOJI_MAP: dict = dict(_emoji_state.get("map") or {})
 PREMIUM_ENABLED = bool(_emoji_state.get("enabled", True))
 for _k, _v in SLOT_OVERRIDES.items():
     if _k in CUSTOM_EMOJI_IDS:
@@ -452,26 +441,29 @@ def _ekey(e: str) -> str:
 
 
 FALLBACK_EMOJI = {
-    "join_live": "🔴", "join_ch": "🟢", "add_account": "➕", "all_account": "🗄️",
-    "add_admin": "➕", "all_admin": "🗄️", "bot_import": "📥", "bot_export": "📤",
-    "admin_panel": "👑", "my_plan": "👤", "support": "💬",
-    "hand_raise": "✋", "leave_live": "🔴",
+    "join_live": "🎧", "join_ch": "🚀", "add_account": "➕", "all_account": "🗄️",
+    "leave_live": "🔌", "send_react": "✨", "dashboard": "🛰️", "access_key": "🔑",
+    "admin_panel": "👑",
+    "enter_key": "🗝️", "switch_access": "🔀", "add_session": "🔐", "add_phone": "📱",
+    "add_qr": "📷", "add_import": "📥", "export": "📤", "hand_raise": "✋",
+    "fleet": "📡", "voice_ops": "🎙️", "health": "💚", "activity": "📜", "alerts": "🔔",
+    "live_monitor": "📺", "refresh": "🔄",
     "gen_key": "🔑", "all_keys": "🗝️", "pending": "⏳", "all_users": "👥", "blocked": "🚫",
     "find_user": "🔎", "broadcast": "📢", "stats": "📊", "settings": "⚙️",
-    "live_sessions": "🟢", "activity": "📜", "backup": "💾", "cleanup": "🧹",
-    "refresh": "🔄", "close": "✖️", "admins": "🛡️", "back": "⬅️", "next": "➡️", "prev": "⬅️",
+    "live_sessions": "🟢", "backup": "💾", "cleanup": "🧹", "close": "✖️",
+    "admins": "🛡️", "back": "⬅️", "next": "➡️", "prev": "⬅️",
     "approve": "✅", "reject": "❌", "block": "🚫", "unblock": "♻️", "revoke": "⛔",
-    "profile": "👤", "extend": "⏳", "limit": "📊", "message": "✉️", "delete": "🗑️",
+    "profile": "👤", "shared": "🔓", "limit": "📊", "message": "✉️", "delete": "🗑️",
     "edit": "✏️", "toggle_on": "🟢", "toggle_off": "🔴", "generate": "✅",
-    "request_access": "📝", "send": "📤", "note": "📝", "skip": "⚡",
+    "request_access": "📝", "send": "📤", "note": "📝", "emoji_mgr": "💎",
     "resend": "🔄", "cancel": "❌", "remove": "🗑️", "confirm": "✅",
-    "emoji_mgr": "💎", "bolt": "⚡", "cam": "🎥", "ok": "✅", "party": "🎉", "key": "🔑",
+    "bolt": "⚡", "cam": "🎥", "ok": "✅", "party": "🎉", "key": "🔑",
     "crown": "👑", "shield": "🛡️", "lock": "🔐",
 }
 
 
 def slot_id(key: str) -> str:
-    """বাটন/স্লটের Premium ID: আগে স্লটের নিজের ID, না থাকলে তার সাধারণ emoji-র Map ID।"""
+    """Premium ID for a slot: its own ID first, otherwise the map ID of its normal emoji."""
     if not PREMIUM_ENABLED:
         return ""
     eid = CUSTOM_EMOJI_IDS.get(key, "")
@@ -481,7 +473,7 @@ def slot_id(key: str) -> str:
 
 
 def bold_text(s: str) -> str:
-    """বাটনের লেখা 𝗕𝗢𝗟𝗗 করে (Telegram বাটনে ফরম্যাটিং চলে না, তাই Unicode bold)।"""
+    """Make button text 𝗕𝗢𝗟𝗗 (Telegram buttons cannot be formatted, so Unicode bold is used)."""
     out = []
     for ch in s:
         if "A" <= ch <= "Z":
@@ -507,8 +499,8 @@ _TAGNAME_RE = re.compile(r"</?\s*([A-Za-z0-9-]+)")
 
 
 def premium_html(text: str, plain: bool = False) -> str:
-    """প্রতিটি মেসেজ BOLD করে + Map-এ থাকা emoji-কে Premium emoji বানায়।
-    plain=True হলে আগে HTML escape করা হয় (যে মেসেজে parse_mode ছিল না)।"""
+    """Make every message BOLD and swap mapped emoji for Premium emoji.
+    plain=True escapes the text first (for messages sent without a parse_mode)."""
     if plain:
         text = html_escape(text, quote=False)
     out, stack = [], []
@@ -556,8 +548,8 @@ def premium_html(text: str, plain: bool = False) -> str:
 
 
 class PremiumBot(ExtBot):
-    """সব sendMessage / editMessageText / caption-কে BOLD + Premium emoji করে পাঠায়।
-    কোনো কারণে রূপান্তর ব্যর্থ হলে আসল মেসেজই যায় — বট কখনো থেমে যাবে না।"""
+    """Sends every message / edit / caption as BOLD + Premium emoji.
+    If the transform fails for any reason the original text is sent - the bot never stops."""
 
     _PREMIUM_ENDPOINTS = {
         "sendMessage": "text", "editMessageText": "text",
@@ -591,7 +583,7 @@ def ce(key: str, fallback: str) -> str:
 
 
 def _icon(key: str, text: str):
-    """(label, icon_id): Premium emoji থাকলে label-এ আলাদা emoji বসবে না।"""
+    """(label, icon_id): when a Premium emoji exists the label carries no extra emoji."""
     eid = slot_id(key)
     if eid:
         return bold_text(text), eid
@@ -614,32 +606,33 @@ def kbtn(key: str, text: str, style: str = "danger") -> SBtn:
 
 # ─── KEYBOARDS & HELPERS ──────────────────────────────────────────────────────
 def admin_kb():
-    """Red 4x2 reply keyboard (BA VC JOINER) + Admin Panel row — Owner/Admin only."""
+    """Reply keyboard for owners / admins."""
     return ReplyKeyboardMarkup(
         [
-            [kbtn("join_live", "JOIN LIVE"),     kbtn("join_ch", "JOIN CH/GRP")],
+            [kbtn("join_live", "JOIN LIVE"),    kbtn("join_ch", "JOIN CH/GRP")],
             [kbtn("add_account", "ADD ACCOUNT"), kbtn("all_account", "ALL ACCOUNT")],
-            [kbtn("add_admin", "ADD ADMIN"),     kbtn("all_admin", "ALL ADMIN")],
-            [kbtn("bot_import", "BOT IMPORT"),   kbtn("bot_export", "BOT EXPORT")],
-            [kbtn("admin_panel", "ADMIN PANEL", style="primary")],
+            [kbtn("leave_live", "LEAVE LIVE"),  kbtn("send_react", "SEND REACT")],
+            [kbtn("dashboard", "DASHBOARD"),    kbtn("admin_panel", "ADMIN PANEL", style="primary")],
         ],
         resize_keyboard=True,
     )
 
 
 def user_kb():
-    """Approved ইউজারদের কিবোর্ড।"""
+    """Reply keyboard for approved users."""
     return ReplyKeyboardMarkup(
         [
-            [kbtn("join_live", "JOIN LIVE"), kbtn("join_ch", "JOIN CH/GRP")],
-            [kbtn("my_plan", "MY PLAN", style="primary"), kbtn("support", "SUPPORT", style="primary")],
+            [kbtn("join_live", "JOIN LIVE"),    kbtn("join_ch", "JOIN CH/GRP")],
+            [kbtn("add_account", "ADD ACCOUNT"), kbtn("all_account", "ALL ACCOUNT")],
+            [kbtn("leave_live", "LEAVE LIVE"),  kbtn("send_react", "SEND REACT")],
+            [kbtn("dashboard", "DASHBOARD"),    kbtn("access_key", "ACCESS KEY")],
         ],
         resize_keyboard=True,
     )
 
 
 def main_kb(uid: int = None):
-    """Role অনুযায়ী কিবোর্ড — uid না দিলে বর্তমান ইউজারের।"""
+    """Role based keyboard - uses the current user when uid is not given."""
     if uid is None:
         uid = current_uid()
     return admin_kb() if is_admin_user(uid) else user_kb()
@@ -664,8 +657,8 @@ def _progress_bar(done: int, total: int) -> tuple[str, int]:
 
 
 # ─── ROLES ────────────────────────────────────────────────────────────────────
-# এই ContextVar প্রতিটি update-এর শুরুতে বর্তমান ইউজারের ID রাখে, যাতে main_kb() /
-# error masking সঠিক role অনুযায়ী কাজ করে (track_user handler দেখুন)।
+# Holds the id of the user of the update being processed (set by track_user), so
+# main_kb() / error masking pick the right role without passing ids around.
 _cur_uid: contextvars.ContextVar = contextvars.ContextVar("cur_uid", default=0)
 
 
@@ -690,7 +683,36 @@ def is_admin(update: Update) -> bool:
     return bool(u and is_admin_user(u.id))
 
 
-# ─── ACCESS CONTROL (Access Key + Approval) ───────────────────────────────────
+# ─── UI CARD HELPERS (the "quote box" look) ───────────────────────────────────
+SEP = "━━━━━━━━━━━━━━━━━━━━"
+
+
+def card(emoji_key: str, emoji_fb: str, title: str, subtitle: str = "", body: str = "") -> str:
+    """Title (bold) + italic subtitle + separator + body."""
+    head = f"{ce(emoji_key, emoji_fb)} <b>{title}</b>"
+    if subtitle:
+        head += f"\n<i>{subtitle}</i>"
+    out = f"{head}\n{SEP}"
+    if body:
+        out += f"\n{body}"
+    return out
+
+
+def tree(rows) -> str:
+    """[(label, value), ...] -> quote box with ├ / └ branches."""
+    rows = list(rows)
+    lines = []
+    for i, (label, value) in enumerate(rows):
+        branch = "└" if i == len(rows) - 1 else "├"
+        lines.append(f"{branch} <b>{label}</b> : {value}")
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def bullets(items) -> str:
+    return "\n".join(f"• {x}" for x in items)
+
+
+# ─── ACCESS CONTROL (approval first, access key unlocks the shared pool) ──────
 def now_ts() -> int:
     return int(time.time())
 
@@ -734,7 +756,7 @@ def user_tag(uid: int, u: dict = None) -> str:
 
 
 def touch_user(user) -> dict:
-    """/start বা গেটে এলে ইউজারের নাম/username রেকর্ড করে রাখে।"""
+    """Record name / username of a user (called on /start and at the gate)."""
     key = str(user.id)
     u = USERS.get(key)
     if u is None:
@@ -778,9 +800,78 @@ def has_access(update: Update) -> bool:
     return bool(u and has_access_uid(u.id))
 
 
-def user_limit(uid: int) -> int:
-    """একবারে সর্বোচ্চ কয়টা account ব্যবহার করতে পারবে (0 = আনলিমিটেড)।"""
+# ── shared access (unlocked by an access key) ────────────────────────────────
+def shared_ok(u: dict) -> bool:
+    if not u or not u.get("shared_on"):
+        return False
+    until = u.get("shared_until")
+    return until in (None, 0) or now_ts() < until
+
+
+def effective_mode(uid: int) -> str:
+    """'shared' = admin's account pool, 'personal' = the user's own accounts."""
     if is_admin_user(uid):
+        return "shared"
+    u = get_user(uid) or {}
+    if u.get("mode") == "shared" and shared_ok(u):
+        return "shared"
+    return "personal"
+
+
+def plan_name(uid: int) -> str:
+    if is_admin_user(uid):
+        return "Owner" if uid in OWNER_IDS else "Admin"
+    return "Premium" if shared_ok(get_user(uid) or {}) else "Member"
+
+
+def shared_left(u: dict) -> str:
+    if not u or not u.get("shared_on"):
+        return "Not activated"
+    if not shared_ok(u):
+        return "Expired"
+    until = u.get("shared_until")
+    return "♾ Lifetime" if until in (None, 0) else fmt_left(until)
+
+
+# ── account scoping ─────────────────────────────────────────────────────────
+def is_pool_acc(info: dict) -> bool:
+    return bool(info.get("pool")) or not info.get("owner")
+
+
+def pool_accounts() -> dict:
+    return {p: i for p, i in load_accounts().items() if is_pool_acc(i)}
+
+
+def user_accounts(uid: int) -> dict:
+    return {p: i for p, i in load_accounts().items()
+            if i.get("owner") == uid and not is_pool_acc(i)}
+
+
+def accounts_for(uid: int) -> dict:
+    """Accounts the user is currently allowed to run."""
+    if effective_mode(uid) == "shared":
+        return pool_accounts()
+    return user_accounts(uid)
+
+
+def manageable_accounts(uid: int) -> dict:
+    """Accounts the user may remove / export (own accounts, or the pool for admins)."""
+    return pool_accounts() if is_admin_user(uid) else user_accounts(uid)
+
+
+def can_manage_acc(uid: int, phone: str) -> bool:
+    return phone in manageable_accounts(uid)
+
+
+def max_own_accounts(uid: int) -> int:
+    if is_admin_user(uid):
+        return 0
+    return max(0, int(SETTINGS.get("max_user_accounts", 10) or 0))
+
+
+def user_limit(uid: int) -> int:
+    """Shared mode only: max accounts per join (0 = unlimited)."""
+    if is_admin_user(uid) or effective_mode(uid) != "shared":
         return 0
     u = get_user(uid) or {}
     lim = u.get("limit")
@@ -802,7 +893,7 @@ def _mask_phones(text: str) -> str:
 
 
 def _fmt_errors(errors: list, limit: int = 5) -> list:
-    """Error লাইন (ডুপ্লিকেট ছাড়া)। সাধারণ ইউজারের কাছে ফোন নাম্বার মাস্ক করা থাকবে।"""
+    """De-duplicated error lines; phone numbers are masked for normal users."""
     uniq = list(dict.fromkeys(errors))[:limit]
     if not is_admin_user(current_uid()):
         uniq = [_mask_phones(x) for x in uniq]
@@ -819,7 +910,7 @@ def bump_stat(uid: int, key: str, n: int = 1):
 
 
 def _phone_free(phone: str, chat_id: int) -> bool:
-    """অন্য কারো Live-এ ব্যস্ত account একই সময়ে দ্বিতীয়বার ব্যবহার করা হবে না।"""
+    """An account that is busy in someone else's live is never used twice."""
     st = live_state.get(phone)
     return st is None or st.get("owner_chat") == chat_id
 
@@ -827,26 +918,32 @@ def _phone_free(phone: str, chat_id: int) -> bool:
 def support_contact() -> str:
     c = (SETTINGS.get("contact") or DEV_CONTACT or "").strip()
     if not c:
-        return "Admin"
+        return "the admin"
     if c.startswith("http"):
         return html_escape(c)
     return html_escape(c if c.startswith("@") else f"@{c}")
 
 
 def _no_accounts_msg() -> str:
-    if is_admin_user(current_uid()):
-        return "❌ Please add an account first."
-    return "❌ এই মুহূর্তে কোনো account উপলব্ধ নেই। Admin-এর সাথে যোগাযোগ করুন।"
+    uid = current_uid()
+    if is_admin_user(uid):
+        return card("shield", "🛡️", "No Accounts", "nothing saved yet",
+                    "Tap <b>ADD ACCOUNT</b> to add your first account.")
+    if effective_mode(uid) == "shared":
+        return card("shield", "🛡️", "No Accounts", "shared pool is empty",
+                    "The shared pool has no accounts right now.\nPlease contact " + support_contact() + ".")
+    return card("shield", "🛡️", "No Accounts", "personal access",
+                "You have not added any account yet.\nTap <b>ADD ACCOUNT</b> to add your own account.")
 
 
 def maintenance_msg() -> str:
-    return SETTINGS.get("maintenance_text") or (
-        "🛠️ <b>SERVER WORK IN PROGRESS</b>\n\n"
-        "বটে এখন আপডেটের কাজ চলছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
+    return SETTINGS.get("maintenance_text") or card(
+        "bolt", "⚡", "Server Work In Progress", "maintenance mode",
+        "We are updating the bot right now.\nPlease try again in a few minutes.",
     )
 
 
-# ─── ACCESS KEYS ──────────────────────────────────────────────────────────────
+# ─── ACCESS KEYS (unlock shared access) ───────────────────────────────────────
 KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -865,12 +962,11 @@ def create_key(days: int, uses: int, creator: int, note: str = "",
     KEYS[code] = {
         "created_at": now_ts(),
         "created_by": creator,
-        "days": int(days),            # Approve হওয়ার পর কত দিন চলবে (0 = Lifetime)
-        "max_uses": int(uses),        # কতজন ব্যবহার করতে পারবে (0 = আনলিমিটেড)
+        "days": int(days),            # shared access length once redeemed (0 = lifetime)
+        "max_uses": int(uses),        # how many users may redeem it (0 = unlimited)
         "uses": 0,
         "active": True,
-        "skip_approval": bool(skip_approval),
-        "limit": limit,               # এই key-র ইউজারের account limit (None = ডিফল্ট)
+        "limit": limit,               # max accounts per join for this key (None = default)
         "note": note,
         "used_by": [],
     }
@@ -918,14 +1014,14 @@ def _is_emoji_error(e: Exception) -> bool:
 
 
 def _disable_custom_emoji(reason: str = ""):
-    """Telegram ID reject করলে সাময়িকভাবে সব Premium emoji বন্ধ (সেভ করা ডাটা নষ্ট হয় না)।"""
+    """If Telegram rejects an ID, switch Premium emoji off (saved data is kept)."""
     global PREMIUM_ENABLED
     logging.warning(f"[CUSTOM_EMOJI] Disabled due to Telegram API error: {reason}")
     PREMIUM_ENABLED = False
 
 
 async def safe_send(send_fn, text: str, **kw):
-    """HTML পার্স এরর হলে ট্যাগ ছাড়া প্লেইন টেক্সটে পাঠায়।"""
+    """Send as HTML; on a parse error retry as plain text."""
     try:
         return await send_fn(text, parse_mode="HTML", **kw)
     except BadRequest as e:
@@ -935,21 +1031,20 @@ async def safe_send(send_fn, text: str, **kw):
         raise
 
 
-# ─── WELCOME MESSAGE (Start চাপলে বড় মেসেজ + নিচে ইউজারনেম) ───────────────────
+# ─── WELCOME / STATUS CARDS ───────────────────────────────────────────────────
 def default_welcome() -> str:
-    return (
-        f"{ce('bolt', '⚡')} <b>𝗕𝗔 𝗩𝗖 𝗝𝗢𝗜𝗡𝗘𝗥</b> {ce('bolt', '⚡')}\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🎉 <b>স্বাগতম!</b>\n"
-        "সবচেয়ে পাওয়ারফুল <b>Live VC Joiner</b> বটে আপনাকে স্বাগত জানাচ্ছি।\n\n"
-        "✨ <b>বটের ফিচারসমূহ</b>\n"
-        "🔴 Multi-Account Live / VC Join\n"
-        "🟢 Channel &amp; Group Bulk Join\n"
-        "✋ Hand Raise All &amp; Leave Live\n"
-        "🛡️ Auto-Rejoin Watchdog &amp; Auto-Mute Protection\n"
-        "⚡ 24/7 Fast &amp; Stable Server\n\n"
-        f"{ce('lock', '🔐')} <b>এই বটটি ব্যবহার করতে Access Key লাগবে।</b>\n"
-        "Key পেতে Admin-এর সাথে যোগাযোগ করুন।"
+    return card(
+        "bolt", "⚡", "BA VC JOINER", "live voice-chat joiner",
+        "🎉 <b>Welcome!</b> The most powerful Live VC Joiner bot.\n\n"
+        "✨ <b>What you can do</b>\n"
+        + bullets([
+            "🎧 Multi-account Live / VC join",
+            "🚀 Channel &amp; group bulk join",
+            "✨ Send reactions with all accounts",
+            "✋ Hand raise · 🔌 leave live in one tap",
+            "🛰️ Live dashboard &amp; health monitor",
+            "🛡️ Auto-rejoin &amp; auto-mute protection",
+        ]),
     )
 
 
@@ -957,46 +1052,55 @@ def welcome_body() -> str:
     return SETTINGS.get("welcome_text") or default_welcome()
 
 
-def build_welcome(uid: int, state: str) -> str:
-    u = get_user(uid) or {}
-    parts = [welcome_body(), "\n\n━━━━━━━━━━━━━━━━━━━━━━\n"]
-
-    if state == "admin":
-        owners = ", ".join(f"<code>{o}</code>" for o in sorted(OWNER_IDS))
-        parts.append(
-            f"{ce('crown', '👑')} <b>Owner</b> : {owners}\n"
-            f"{ce('shield', '🛡️')} <b>Admins</b> : {len(admins)}\n"
-            f"👥 <b>Accounts</b> : {len(load_accounts())}\n\n"
-            "<b>Now You Can Use This Bot....</b>\n"
-        )
-    elif state == "approved":
-        parts.append(
-            f"{ce('ok', '✅')} <b>Access Active</b> : {fmt_left(u.get('expires_at'))}\n\n"
-            "<b>Now You Can Use This Bot....</b>\n"
-        )
-    elif state == "pending":
-        parts.append(
-            "⏳ <b>আপনার রিকোয়েস্ট Admin Approval-এর অপেক্ষায় আছে।</b>\n"
-            "Approve হলেই এখানে জানিয়ে দেওয়া হবে।\n"
-        )
-    else:
-        if state == "expired":
-            parts.append("⌛ <i>আপনার আগের Access-এর মেয়াদ শেষ হয়েছে।</i>\n")
-        elif state == "rejected":
-            parts.append("❌ <i>আপনার আগের রিকোয়েস্ট Reject হয়েছে।</i>\n")
-        if SETTINGS.get("key_required"):
-            parts.append(
-                f"{ce('key', '🔑')} <b>আপনার Access Key নিচে পাঠান 👇</b>\n"
-                "<i>Format</i> : <code>BA-XXXX-XXXX-XXXX</code>\n"
-            )
-        else:
-            parts.append("📝 নিচের <b>Request Access</b> বাটনে চাপুন 👇\n")
-
-    parts.append("━━━━━━━━━━━━━━━━━━━━━━\n")
-    parts.append(
-        f"<blockquote>👤 <b>User</b> : {user_tag(uid, u)}\n🆔 <b>ID</b> : <code>{uid}</code></blockquote>"
+def user_block(uid: int, u: dict = None) -> str:
+    u = u if u is not None else (get_user(uid) or {})
+    return (
+        f"<blockquote>👤 <b>User</b> : {user_tag(uid, u)}\n"
+        f"🆔 <b>ID</b> : <code>{uid}</code></blockquote>"
     )
-    return "".join(parts)
+
+
+def account_count_text(uid: int) -> str:
+    if is_admin_user(uid):
+        return f"{len(pool_accounts())}"
+    mx = max_own_accounts(uid)
+    return f"{len(user_accounts(uid))}/{mx if mx else '∞'}"
+
+
+def _count_users_basic() -> list:
+    out = []
+    for uid in USERS:
+        try:
+            if not is_admin_user(int(uid)):
+                out.append(uid)
+        except ValueError:
+            pass
+    return out
+
+
+def status_card(uid: int, state: str) -> str:
+    """The card that follows the welcome text, depending on the user's state."""
+    if state in ("admin", "approved"):
+        rows = [("Plan", plan_name(uid)),
+                ("Access", effective_mode(uid)),
+                ("Your Accounts", account_count_text(uid))]
+        if state == "admin":
+            rows.append(("Users", str(len(_count_users_basic()))))
+        return tree(rows) + "\n<b>You can use the bot now — pick an option below 👇</b>"
+    if state == "pending":
+        return (
+            "⏳ <b>Request sent to the admin</b>\n"
+            "You will be notified here as soon as it is approved."
+        )
+    if state == "rejected":
+        return "❌ <b>Your last request was rejected.</b>\nTap the button below to request again."
+    if state == "expired":
+        return "⌛ <b>Your access has expired.</b>\nTap the button below to request again."
+    return "📝 <b>Access request required</b>\nTap the button below to send a request to the admin."
+
+
+def build_welcome(uid: int, state: str) -> str:
+    return f"{welcome_body()}\n\n{status_card(uid, state)}\n\n{user_block(uid)}"
 
 
 def request_kb() -> InlineKeyboardMarkup:
@@ -1006,7 +1110,7 @@ def request_kb() -> InlineKeyboardMarkup:
 def _welcome_markup(uid: int, state: str):
     if state in ("admin", "approved"):
         return main_kb(uid)
-    if state in ("new", "expired", "rejected") and not SETTINGS.get("key_required"):
+    if state in ("rejected", "expired"):
         return request_kb()
     return ReplyKeyboardRemove()
 
@@ -1027,32 +1131,23 @@ async def send_welcome(send_fn, uid: int, state: str):
 # ─── REQUEST / APPROVAL FLOW ──────────────────────────────────────────────────
 def _apply_approval(uid: int, by) -> None:
     u = get_user(uid)
-    days = int(u.get("key_days") or 0)
     u["status"] = "approved"
     u["approved_at"] = now_ts()
     u["approved_by"] = by
-    u["expires_at"] = now_ts() + days * 86400 if days > 0 else None
-    if u.get("key_limit") is not None:
-        u["limit"] = u["key_limit"]
+    u["expires_at"] = None
+    u.setdefault("mode", "personal")
     save_users()
 
 
 def request_card(uid: int) -> str:
     u = get_user(uid) or {}
-    code = u.get("key")
-    key_line = f"🔑 <b>Key</b> : <code>{html_escape(code)}</code>\n" if code else "🔑 <b>Key</b> : (no key)\n"
-    note = (KEYS.get(code, {}) or {}).get("note") if code else ""
-    if note:
-        key_line += f"📝 <b>Note</b> : {html_escape(note)}\n"
-    return (
-        "🆕 <b>NEW ACCESS REQUEST</b>\n\n"
+    return card(
+        "bolt", "⚡", "New Access Request", "waiting for approval",
         "<blockquote>"
         f"👤 <b>User</b> : {user_tag(uid, u)}\n"
         f"🆔 <b>ID</b> : <code>{uid}</code>\n"
-        f"{key_line}"
-        f"⏳ <b>Validity</b> : {fmt_days(u.get('key_days'))}\n"
         f"🕒 <b>Time</b> : {fmt_ts(u.get('requested_at'))}"
-        "</blockquote>"
+        "</blockquote>",
     )
 
 
@@ -1078,105 +1173,188 @@ async def notify_admins(bot, text: str, kb=None):
 
 
 async def submit_request(bot, uid: int) -> str:
-    """Approval সিস্টেম — 'approved' (সরাসরি) অথবা 'pending' (Admin-এর অপেক্ষায়) ফেরত দেয়।"""
+    """Returns 'approved' (auto) or 'pending' (waiting for an admin)."""
     u = get_user(uid)
     if not SETTINGS.get("approval_required"):
         _apply_approval(uid, "auto")
-        log_event(f"✅ {u.get('name')} ({uid}) auto-approved")
+        log_event(f"✅ {u.get('name')} ({uid}) auto-approved", uid)
         return "approved"
     u["status"] = "pending"
     u["requested_at"] = now_ts()
     save_users()
-    log_event(f"🆕 {u.get('name')} ({uid}) requested access")
+    log_event(f"🆕 {u.get('name')} ({uid}) requested access", uid)
     if SETTINGS.get("notify_admins", True):
         await notify_admins(bot, request_card(uid), request_admin_kb(uid))
     return "pending"
 
 
 def approved_text(uid: int) -> str:
-    return (
-        "🎉 <b>ACCESS APPROVED!</b>\n\n"
-        f"{plan_text(uid)}\n\n"
-        "নিচের মেনু থেকে ব্যবহার শুরু করুন 👇"
+    return card(
+        "party", "🎉", "Access Approved", "welcome aboard",
+        tree([("Plan", plan_name(uid)), ("Access", "personal"),
+              ("Your Accounts", account_count_text(uid))])
+        + "\nTap <b>ADD ACCOUNT</b> to add your own account, then <b>JOIN LIVE</b> 👇",
     )
 
 
-def plan_text(uid: int) -> str:
+def access_card(uid: int) -> str:
     u = get_user(uid) or {}
-    lim = user_limit(uid)
-    stats = u.get("stats", {})
-    return (
-        "<blockquote>"
-        f"📅 <b>Validity</b> : {fmt_left(u.get('expires_at'))}\n"
-        f"📊 <b>Account limit</b> : {lim if lim else 'Unlimited'} per join\n"
-        f"🔴 <b>Live joins</b> : {stats.get('live_joins', 0)}\n"
-        f"🟢 <b>Channel/Group joins</b> : {stats.get('ch_joins', 0)}"
-        "</blockquote>"
-    )
+    mode = effective_mode(uid)
+    rows = [
+        ("Plan", plan_name(uid)),
+        ("Your Accounts", account_count_text(uid)),
+        ("Shared Access", shared_left(u) if not is_admin_user(uid) else "Always on"),
+    ]
+    if mode == "shared" and not is_admin_user(uid):
+        lim = user_limit(uid)
+        rows.append(("Per-join limit", str(lim) if lim else "Unlimited"))
+    return card("shield", "🛡️", "Access", f"{mode} access", tree(rows))
 
 
-async def try_redeem(update: Update, ctx: ContextTypes.DEFAULT_TYPE, raw: str):
-    """ইউজার Access Key পাঠালে যাচাই করে → Approval / সরাসরি Access।"""
+def access_kb(uid: int) -> InlineKeyboardMarkup:
+    rows = []
+    if not is_admin_user(uid):
+        rows.append([
+            ib("enter_key", "ENTER ACCESS KEY", "acc:enter", style="success"),
+            ib("switch_access", "SWITCH ACCESS", "acc:switch", style="danger"),
+        ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    await safe_send(update.message.reply_text, access_card(uid), reply_markup=access_kb(uid))
+    return MAIN_MENU
+
+
+async def access_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
+        return
+    u = get_user(uid) or {}
+    if q.data == "acc:enter":
+        ctx.user_data["await"] = {"t": "key"}
+        await q.answer()
+        await safe_send(
+            q.message.reply_text,
+            card("key", "🔑", "Enter Access Key", "unlock the shared pool",
+                 "Send your access key now 👇\n<i>Format</i> : <code>BA-XXXX-XXXX-XXXX</code>\n\n"
+                 "Send /cancel to abort."),
+        )
+        return
+    if q.data == "acc:switch":
+        if not shared_ok(u):
+            await q.answer("🔑 Enter an access key first to unlock shared access.", show_alert=True)
+            return
+        u["mode"] = "personal" if u.get("mode") == "shared" else "shared"
+        save_users()
+        await q.answer(f"Switched to {u['mode']} access")
+        try:
+            await q.edit_message_text(
+                access_card(uid), parse_mode="HTML", reply_markup=access_kb(uid)
+            )
+        except BadRequest:
+            pass
+
+
+async def await_key(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
+    """Text handler for the 'key' await: redeem an access key for shared access."""
     user = update.effective_user
     uid = user.id
     msg = update.effective_message
-    touch_user(user)
-
+    raw = (msg.text or "").strip()
     if _throttled(uid):
-        await msg.reply_text(
-            "⏳ অনেকবার ভুল key দিয়েছেন। ১০ মিনিট পরে আবার চেষ্টা করুন।",
-            reply_markup=ReplyKeyboardRemove(),
-        )
+        await msg.reply_text("⏳ Too many wrong keys. Try again in 10 minutes.")
         return
-
     code = normalize_key(raw)
     k = KEYS.get(code)
     problem = None
     if not k:
-        problem = "❌ <b>Invalid Access Key.</b>"
+        problem = "❌ <b>Invalid access key.</b>"
     elif key_state(k) == "disabled":
-        problem = "⛔ <b>এই Key বন্ধ করে দেওয়া হয়েছে।</b>"
+        problem = "⛔ <b>This key has been disabled.</b>"
     elif key_state(k) == "used":
-        problem = "⚠️ <b>এই Key আগেই ব্যবহার হয়ে গেছে।</b>"
+        problem = "⚠️ <b>This key has already been used up.</b>"
     elif uid in k.get("used_by", []):
-        problem = "⚠️ <b>এই Key আপনি আগেই ব্যবহার করেছেন।</b>"
-
+        problem = "⚠️ <b>You already used this key.</b>"
     if problem:
         _note_fail(uid)
         await safe_send(
             msg.reply_text,
-            f"{problem}\n\nসঠিক key পাঠান অথবা {support_contact()}-এর সাথে যোগাযোগ করুন।",
-            reply_markup=ReplyKeyboardRemove(),
+            f"{problem}\n\nSend a valid key, or contact {support_contact()}.\n<i>/cancel to abort</i>",
         )
+        ctx.user_data["await"] = aw
         return
 
-    # ✔ valid key
     k["uses"] = k.get("uses", 0) + 1
     k.setdefault("used_by", []).append(uid)
     save_keys()
     u = get_user(uid)
-    u["key"] = code
-    u["key_days"] = int(k.get("days", 0))
-    u["key_limit"] = k.get("limit")
-    save_users()
-
-    if k.get("skip_approval"):
-        _apply_approval(uid, "key")
-        log_event(f"🔑 {u.get('name')} ({uid}) activated via key (no approval)")
-        await safe_send(msg.reply_text, approved_text(uid), reply_markup=user_kb())
-        return
-
-    result = await submit_request(ctx.bot, uid)
-    if result == "approved":
-        await safe_send(msg.reply_text, approved_text(uid), reply_markup=user_kb())
+    days = int(k.get("days", 0))
+    if days <= 0 or (shared_ok(u) and u.get("shared_until") is None):
+        u["shared_until"] = None
     else:
+        cur = u.get("shared_until") if shared_ok(u) else None
+        u["shared_until"] = max(now_ts(), cur or 0) + days * 86400
+    u["shared_on"] = True
+    u["mode"] = "shared"
+    u["key"] = code
+    if k.get("limit") is not None:
+        u["limit"] = k["limit"]
+    save_users()
+    log_event(f"🔑 {u.get('name')} ({uid}) unlocked shared access", uid)
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    await safe_send(
+        msg.chat.send_message,
+        card("party", "🎉", "Shared Access Unlocked", "you can now run the shared pool",
+             tree([("Plan", plan_name(uid)), ("Shared Access", shared_left(u)),
+                   ("Access", effective_mode(uid))])
+             + "\nUse <b>SWITCH ACCESS</b> any time to go back to your own accounts."),
+        reply_markup=main_kb(uid),
+    )
+
+
+async def grant_shared(bot, uid: int, days: int, by: int) -> bool:
+    """Admin helper: give / extend shared access directly (0 = lifetime)."""
+    u = get_user(uid)
+    if not u:
+        return False
+    if days <= 0:
+        u["shared_until"] = None
+    else:
+        cur = u.get("shared_until") if shared_ok(u) else None
+        u["shared_until"] = max(now_ts(), cur or 0) + days * 86400
+    u["shared_on"] = True
+    save_users()
+    log_event(f"🔓 shared access {fmt_days(days)} for {u.get('name')} ({uid}) by {by}", by)
+    try:
         await safe_send(
-            msg.reply_text,
-            f"{ce('ok', '✅')} <b>Key Accepted!</b>\n\n"
-            "⏳ আপনার রিকোয়েস্ট Admin-এর কাছে পাঠানো হয়েছে।\n"
-            "Approve হলেই এখানে জানানো হবে।",
-            reply_markup=ReplyKeyboardRemove(),
+            partial(bot.send_message, uid),
+            card("party", "🎉", "Shared Access Granted", "from the admin",
+                 tree([("Shared Access", shared_left(u))])
+                 + "\nOpen <b>ACCESS KEY</b> → <b>SWITCH ACCESS</b> to use it."),
+            reply_markup=main_kb(uid),
         )
+    except Exception:
+        pass
+    return True
+
+
+async def revoke_shared(bot, uid: int, by: int) -> bool:
+    u = get_user(uid)
+    if not u:
+        return False
+    u["shared_on"] = False
+    u["shared_until"] = None
+    u["mode"] = "personal"
+    save_users()
+    log_event(f"🔒 shared access revoked for {u.get('name')} ({uid}) by {by}", by)
+    return True
 
 
 async def approve_user(bot, uid: int, by: int) -> bool:
@@ -1184,7 +1362,7 @@ async def approve_user(bot, uid: int, by: int) -> bool:
     if not u:
         return False
     _apply_approval(uid, by)
-    log_event(f"✅ {u.get('name')} ({uid}) approved by {by}")
+    log_event(f"✅ {u.get('name')} ({uid}) approved by {by}", by)
     try:
         await safe_send(partial(bot.send_message, uid), approved_text(uid), reply_markup=user_kb())
     except Exception as e:
@@ -1192,28 +1370,19 @@ async def approve_user(bot, uid: int, by: int) -> bool:
     return True
 
 
-def _refund_key(uid: int):
-    u = get_user(uid) or {}
-    code = u.get("key")
-    k = KEYS.get(code) if code else None
-    if k and uid in k.get("used_by", []):
-        k["used_by"].remove(uid)
-        k["uses"] = max(0, k.get("uses", 1) - 1)
-        save_keys()
-
-
 async def reject_user(bot, uid: int, by: int) -> bool:
     u = get_user(uid)
     if not u:
         return False
-    _refund_key(uid)
     u["status"] = "rejected"
     save_users()
-    log_event(f"❌ {u.get('name')} ({uid}) rejected by {by}")
+    log_event(f"❌ {u.get('name')} ({uid}) rejected by {by}", by)
     try:
         await safe_send(
             partial(bot.send_message, uid),
-            f"❌ <b>আপনার রিকোয়েস্ট Reject করা হয়েছে।</b>\n\nযোগাযোগ: {support_contact()}",
+            card("shield", "🛡️", "Request Rejected", "access not granted",
+                 f"Your request was rejected.\nContact {support_contact()} for help."),
+            reply_markup=request_kb(),
         )
     except Exception as e:
         logging.warning(f"[REJECT] notify {uid}: {e}")
@@ -1228,11 +1397,11 @@ async def block_user(bot, uid: int, by: int) -> bool:
         u["blocked_prev"] = u.get("status", "new")
     u["status"] = "blocked"
     save_users()
-    log_event(f"🚫 {u.get('name')} ({uid}) blocked by {by}")
+    log_event(f"🚫 {u.get('name')} ({uid}) blocked by {by}", by)
     try:
         await safe_send(
             partial(bot.send_message, uid),
-            "🚫 <b>আপনাকে এই বট থেকে Block করা হয়েছে।</b>",
+            card("shield", "🛡️", "Blocked", "access removed", "You have been blocked from this bot."),
             reply_markup=ReplyKeyboardRemove(),
         )
     except Exception:
@@ -1247,11 +1416,11 @@ async def unblock_user(bot, uid: int, by: int) -> bool:
     prev = u.pop("blocked_prev", "new")
     u["status"] = "approved" if prev == "approved" else "new"
     save_users()
-    log_event(f"♻️ {u.get('name')} ({uid}) unblocked by {by}")
+    log_event(f"♻️ {u.get('name')} ({uid}) unblocked by {by}", by)
     try:
         await safe_send(
             partial(bot.send_message, uid),
-            "♻️ <b>আপনার Block তুলে নেওয়া হয়েছে।</b>\n/start চাপুন।",
+            card("ok", "✅", "Unblocked", "welcome back", "Your block was removed. Send /start to continue."),
         )
     except Exception:
         pass
@@ -1264,12 +1433,15 @@ async def revoke_user(bot, uid: int, by: int) -> bool:
         return False
     u["status"] = "new"
     u["expires_at"] = None
+    u["shared_on"] = False
+    u["mode"] = "personal"
     save_users()
-    log_event(f"⛔ {u.get('name')} ({uid}) access revoked by {by}")
+    log_event(f"⛔ {u.get('name')} ({uid}) access revoked by {by}", by)
     try:
         await safe_send(
             partial(bot.send_message, uid),
-            "⛔ <b>আপনার Access বাতিল করা হয়েছে।</b>\n\nআবার ব্যবহার করতে /start চাপুন।",
+            card("shield", "🛡️", "Access Revoked", "membership removed",
+                 "Your access was revoked. Send /start to request again."),
             reply_markup=ReplyKeyboardRemove(),
         )
     except Exception:
@@ -1298,89 +1470,67 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
                 try:
                     await ctx.bot.send_message(
                         oid,
-                        "⚠️ কোনো Premium Emoji ID ভুল ছিল, তাই সব Premium emoji সাময়িকভাবে বন্ধ "
-                        "করা হয়েছে। Admin Panel → Emoji Manager থেকে ID ঠিক করে Premium আবার ON করুন।",
+                        "⚠️ A Premium emoji ID was rejected, so Premium emoji are switched off for now. "
+                        "Fix it in Admin Panel -> Emoji Manager and turn Premium back ON.",
                     )
                 except Exception:
                     pass
 
 
 # ─── /start & MAIN MENU ───────────────────────────────────────────────────────
+async def begin_access(update: Update, ctx: ContextTypes.DEFAULT_TYPE, state: str):
+    """New / expired users: the approval request is sent automatically."""
+    uid = update.effective_user.id
+    result = await submit_request(ctx.bot, uid)
+    await send_welcome(
+        update.effective_message.reply_text, uid, "approved" if result == "approved" else "pending"
+    )
+
+
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     ctx.user_data.pop("await", None)
     touch_user(user)
     uid = user.id
     state = access_state(uid)
+    msg = update.effective_message
 
     if state == "blocked":
-        await update.message.reply_text(
-            "🚫 <b>আপনাকে এই বট থেকে Block করা হয়েছে।</b>\n\n"
-            f"যোগাযোগ: {support_contact()}",
-            parse_mode="HTML",
+        await safe_send(
+            msg.reply_text,
+            card("shield", "🛡️", "Blocked", "access removed",
+                 f"You have been blocked from this bot.\nContact {support_contact()}."),
             reply_markup=ReplyKeyboardRemove(),
         )
         return MAIN_MENU
 
-    if state == "approved" and SETTINGS.get("maintenance"):
-        await safe_send(update.message.reply_text, maintenance_msg(), reply_markup=user_kb())
+    if state != "admin" and SETTINGS.get("maintenance"):
+        await safe_send(msg.reply_text, maintenance_msg(), reply_markup=ReplyKeyboardRemove())
         return MAIN_MENU
 
-    # key লাগবে না + approval লাগবে না → সরাসরি Access
-    if state in ("new", "expired", "rejected") and not SETTINGS.get("key_required") \
-            and not SETTINGS.get("approval_required") and not SETTINGS.get("maintenance"):
-        u = get_user(uid)
-        u.pop("key", None)
-        u["key_days"] = 0
-        _apply_approval(uid, "auto")
-        state = "approved"
-
-    if state in ("new", "expired", "rejected") and SETTINGS.get("maintenance"):
-        await safe_send(update.message.reply_text, maintenance_msg(), reply_markup=ReplyKeyboardRemove())
+    if state in ("new", "expired"):
+        await begin_access(update, ctx, state)
         return MAIN_MENU
 
-    await send_welcome(update.message.reply_text, uid, state)
+    await send_welcome(msg.reply_text, uid, state)
     return MAIN_MENU
 
 
 async def gate_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE, state: str, text: str):
-    """Approved নন এমন ইউজার কিছু লিখলে: key হিসেবে যাচাই / স্ট্যাটাস মেসেজ।"""
+    """Any text from a user who has no access yet."""
     msg = update.message
     touch_user(update.effective_user)
 
     if state == "blocked":
-        await msg.reply_text("🚫 আপনাকে এই বট থেকে Block করা হয়েছে।", reply_markup=ReplyKeyboardRemove())
+        await msg.reply_text("🚫 You have been blocked from this bot.", reply_markup=ReplyKeyboardRemove())
         return MAIN_MENU
     if SETTINGS.get("maintenance"):
         await safe_send(msg.reply_text, maintenance_msg(), reply_markup=ReplyKeyboardRemove())
         return MAIN_MENU
-    if state == "pending":
-        await msg.reply_text(
-            "⏳ আপনার রিকোয়েস্ট Admin Approval-এর অপেক্ষায় আছে। অনুগ্রহ করে অপেক্ষা করুন।",
-            reply_markup=ReplyKeyboardRemove(),
-        )
+    if state in ("new", "expired"):
+        await begin_access(update, ctx, state)
         return MAIN_MENU
-
-    # new / expired / rejected
-    if SETTINGS.get("key_required"):
-        if text and not is_menu_button(text):
-            await try_redeem(update, ctx, text)
-        else:
-            await safe_send(
-                msg.reply_text,
-                f"{ce('key', '🔑')} <b>ACCESS KEY REQUIRED</b>\n\n"
-                "আপনার Access Key পাঠান 👇\n"
-                "<i>Format</i> : <code>BA-XXXX-XXXX-XXXX</code>\n\n"
-                f"Key নেই? {support_contact()}-এর সাথে যোগাযোগ করুন।",
-                reply_markup=ReplyKeyboardRemove(),
-            )
-        return MAIN_MENU
-
-    await safe_send(
-        msg.reply_text,
-        "📝 <b>ACCESS REQUIRED</b>\n\nনিচের বাটনে চাপ দিয়ে Access Request পাঠান 👇",
-        reply_markup=request_kb(),
-    )
+    await send_welcome(msg.reply_text, update.effective_user.id, state)
     return MAIN_MENU
 
 
@@ -1390,25 +1540,19 @@ async def req_access_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     touch_user(q.from_user)
     st = access_state(uid)
     if st in ("admin", "approved"):
-        await q.answer("✅ আপনার Access আগে থেকেই আছে।", show_alert=True)
+        await q.answer("✅ You already have access.", show_alert=True)
         return
     if st == "blocked":
-        await q.answer("🚫 আপনি Block করা আছেন।", show_alert=True)
+        await q.answer("🚫 You are blocked.", show_alert=True)
         return
     if st == "pending":
-        await q.answer("⏳ আপনার রিকোয়েস্ট ইতিমধ্যে পাঠানো হয়েছে।", show_alert=True)
-        return
-    if SETTINGS.get("key_required"):
-        await q.answer("🔑 Access Key লাগবে — key পাঠান।", show_alert=True)
+        await q.answer("⏳ Your request is already waiting for approval.", show_alert=True)
         return
     if SETTINGS.get("maintenance"):
-        await q.answer("🛠️ সার্ভারে কাজ চলছে, পরে চেষ্টা করুন।", show_alert=True)
+        await q.answer("🛠️ Server work in progress, try later.", show_alert=True)
         return
 
-    await q.answer("📨 Request পাঠানো হচ্ছে...")
-    u = get_user(uid)
-    u.pop("key", None)
-    u["key_days"] = 0
+    await q.answer("📨 Sending request...")
     result = await submit_request(ctx.bot, uid)
     try:
         await q.edit_message_reply_markup(reply_markup=None)
@@ -1417,39 +1561,7 @@ async def req_access_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if result == "approved":
         await safe_send(q.message.reply_text, approved_text(uid), reply_markup=user_kb())
     else:
-        await q.message.reply_text(
-            "⏳ আপনার রিকোয়েস্ট Admin-এর কাছে পাঠানো হয়েছে। Approve হলে জানানো হবে।"
-        )
-
-
-async def show_plan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if access_state(uid) == "admin":
-        await update.message.reply_text(
-            "👑 <b>Owner / Admin</b>\n\nআপনার Access আনলিমিটেড।",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
-        return MAIN_MENU
-    u = get_user(uid) or {}
-    code = u.get("key") or ""
-    masked = (code[:6] + "••••" + code[-4:]) if len(code) >= 12 else (code or "—")
-    await safe_send(
-        update.message.reply_text,
-        f"👤 <b>MY PLAN</b>\n\n{plan_text(uid)}\n"
-        f"🔑 <b>Key</b> : <code>{html_escape(masked)}</code>",
-        reply_markup=main_kb(),
-    )
-    return MAIN_MENU
-
-
-async def show_support(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await safe_send(
-        update.message.reply_text,
-        f"💬 <b>SUPPORT</b>\n\nযেকোনো সমস্যা বা Key-র জন্য যোগাযোগ করুন : {support_contact()}",
-        reply_markup=main_kb(),
-    )
-    return MAIN_MENU
+        await safe_send(q.message.reply_text, build_welcome(uid, "pending"))
 
 
 async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1461,7 +1573,6 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     upper = _norm(t)
     state = access_state(user.id)
 
-    # Access নেই → Key গেট
     if state not in ("admin", "approved"):
         return await gate_text(update, ctx, state, t)
 
@@ -1473,41 +1584,32 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if "JOIN LIVE" in upper:
         return await live_start(update, ctx)
-    elif "JOIN CH/GRP" in upper:
+    if "JOIN CH/GRP" in upper:
         return await ch_join_start(update, ctx)
-    elif "MY PLAN" in upper:
-        return await show_plan(update, ctx)
-    elif "SUPPORT" in upper:
-        return await show_support(update, ctx)
-
-    admin_only = (
-        "ADMIN PANEL", "ADD ACCOUNT", "ALL ACCOUNT", "ADD ADMIN", "ALL ADMIN", "IMPORT", "EXPORT",
-    )
-    if any(k in upper for k in admin_only):
+    if "ADD ACCOUNT" in upper:
+        return await add_start(update, ctx)
+    if "ALL ACCOUNT" in upper:
+        return await show_list(update, ctx)
+    if "LEAVE LIVE" in upper:
+        return await leave_live_menu(update, ctx)
+    if "SEND REACT" in upper:
+        return await react_start(update, ctx)
+    if "DASHBOARD" in upper:
+        return await dash_open(update, ctx)
+    if "ACCESS KEY" in upper:
+        return await show_access(update, ctx)
+    if "ADMIN PANEL" in upper:
         if not is_adm:
-            await update.message.reply_text("⛔ এটি শুধু Owner/Admin-এর জন্য।", reply_markup=main_kb())
+            await update.message.reply_text("⛔ This is for the owner / admins only.", reply_markup=main_kb())
             return MAIN_MENU
-        if "ADMIN PANEL" in upper:
-            return await panel_open(update, ctx)
-        elif "ADD ACCOUNT" in upper:
-            return await add_start(update, ctx)
-        elif "ALL ACCOUNT" in upper:
-            return await show_list(update, ctx)
-        elif "ADD ADMIN" in upper:
-            return await add_admin_start(update, ctx)
-        elif "ALL ADMIN" in upper:
-            return await show_admins(update, ctx)
-        elif "IMPORT" in upper:
-            return await import_start(update, ctx)
-        elif "EXPORT" in upper:
-            return await export_accounts(update, ctx)
+        return await panel_open(update, ctx)
 
-    await update.message.reply_text("Please use the buttons 👇", reply_markup=main_kb())
+    await update.message.reply_text("Please use the buttons below 👇", reply_markup=main_kb())
     return MAIN_MENU
 
 
 async def stale_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Conversation state নেই (যেমন বট রিস্টার্টের পর) এমন টেক্সট মেসেজ।"""
+    """Text that arrives without a conversation state (e.g. after a restart)."""
     user = update.effective_user
     if not user or not update.message:
         return
@@ -1515,8 +1617,11 @@ async def stale_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if state not in ("admin", "approved"):
         await gate_text(update, ctx, state, (update.message.text or "").strip())
         return
+    if is_menu_button(update.message.text or ""):
+        await menu_handler(update, ctx)
+        return
     await update.message.reply_text(
-        "🔄 বট রিস্টার্ট হয়েছে — মেনু চালু করতে /start চাপুন।", reply_markup=main_kb()
+        "🔄 Please tap a button below, or send /start.", reply_markup=main_kb()
     )
 
 
@@ -1575,20 +1680,358 @@ async def get_client(phone: str, session_str: str) -> TelegramClient:
     return c
 
 
+# ─── ACCOUNT REGISTRATION (ownership + limits) ────────────────────────────────
+def _register_account(uid: int, phone: str, name: str, session: str):
+    """Save an account for a user. Returns (ok, error_text)."""
+    accs = load_accounts()
+    ex = accs.get(phone)
+    if ex is not None:
+        mine = (ex.get("owner") == uid) or (is_admin_user(uid) and is_pool_acc(ex))
+        if not mine:
+            return False, "This number is already registered by another user."
+    elif not is_admin_user(uid):
+        mx = max_own_accounts(uid)
+        if mx and len(user_accounts(uid)) >= mx:
+            return False, f"Account limit reached ({mx}). Remove one first."
+    entry = {"name": name, "session": session, "owner": uid}
+    if is_admin_user(uid):
+        entry["pool"] = True
+    accs[phone] = entry
+    save_accounts(accs)
+    log_event(f"➕ account {name} added", uid)
+    return True, ""
+
+
+def _saved_card(name: str, phone: str, uid: int) -> str:
+    return card(
+        "ok", "✅", "Account Saved", "ready to use",
+        tree([("Name", html_escape(name)), ("Phone", f"<code>{html_escape(phone)}</code>"),
+              ("Your Accounts", account_count_text(uid))]),
+    )
+
+
+def _new_client(session: str = "") -> TelegramClient:
+    return TelegramClient(
+        StringSession(session),
+        API_ID,
+        API_HASH,
+        device_model="Desktop",
+        system_version="Windows 10",
+        app_version="5.6.3 x64",
+        lang_code="en",
+        system_lang_code="en-US",
+        connection_retries=5,
+        retry_delay=1,
+        timeout=30,
+    )
+
+
 # ─── ADD ACCOUNT ──────────────────────────────────────────────────────────────
+def add_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [ib("add_session", "ADD BY SESSION STRING", "add:sess", style="danger")],
+        [ib("add_phone", "ADD BY PHONE NUMBER", "add:phone", style="danger")],
+        [ib("add_qr", "ADD BY QR LOGIN", "add:qr", style="danger")],
+        [ib("add_import", "IMPORT FILE", "add:import", style="primary")],
+    ])
+
+
 async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    n = len(load_accounts())
-    await update.message.reply_text(
-        f"➕ <b>ADD ACCOUNT</b>\n\n"
-        f"Already saved : <b>{n}</b> accounts\n\n"
-        f"Send your phone number 👇\n"
-        f"<b><i>Format</i></b> : <code>+8801XXXXXXXXX</code>\n\n"
-        f"<b><i>Cancel</i></b> : /cancel",
-        parse_mode="HTML",
+    uid = update.effective_user.id
+    ctx.user_data.pop("await", None)
+    await _cleanup_pending_login(ctx)
+    body = (
+        tree([("Your Accounts", account_count_text(uid))])
+        + "\nTap a button to start.\n\n"
+        + bullets([
+            "<b>Session String</b> — no OTP needed (use this when the code does not arrive)",
+            "<b>Phone Number</b> — login code from Telegram",
+            "<b>QR Login</b> — approve from another device, no code needed",
+            "<b>Import File</b> — restore a file made with EXPORT",
+        ])
+    )
+    await safe_send(
+        update.message.reply_text,
+        card("add_account", "➕", "Add Account", "choose a login method", body),
+        reply_markup=add_menu_kb(),
+    )
+    return MAIN_MENU
+
+
+async def _need_access(q) -> bool:
+    if not has_access_uid(q.from_user.id):
+        await q.answer("⛔ Access required", show_alert=True)
+        return True
+    return False
+
+
+async def add_sess_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if await _need_access(q):
+        return
+    await q.answer()
+    await _cleanup_pending_login(ctx)
+    ctx.user_data["await"] = {"t": "sess"}
+    await safe_send(
+        q.message.reply_text,
+        card("add_session", "🔐", "Session String", "no OTP needed",
+             "Send your <b>Telethon string session</b> now 👇\n\n"
+             + bullets([
+                 "The message is deleted right after it is read",
+                 "Keep the string private — it is full access to the account",
+             ])
+             + "\n\nSend /cancel to abort."),
+    )
+
+
+async def await_session(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
+    user = update.effective_user
+    uid = user.id
+    msg = update.effective_message
+    sess = (msg.text or "").strip()
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    status = await msg.chat.send_message("⏳ Checking the session...")
+    client = None
+    try:
+        client = TelegramClient(StringSession(sess), API_ID, API_HASH)
+        await asyncio.wait_for(client.connect(), timeout=35)
+        if not await client.is_user_authorized():
+            raise ValueError("expired")
+        me = await client.get_me()
+    except Exception as e:
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        await safe_send(
+            status.edit_text,
+            card("shield", "🛡️", "Invalid Session", "could not log in",
+                 "That session string is invalid, expired, or logged out.\n"
+                 f"<i>{html_escape(type(e).__name__)}</i>\n\nTry again from <b>ADD ACCOUNT</b>."),
+        )
+        return
+    phone = f"+{me.phone}" if getattr(me, "phone", None) else f"id{me.id}"
+    name = f"{me.first_name or ''} {me.last_name or ''}".strip() or phone
+    ok, err = _register_account(uid, phone, name, client.session.save())
+    if not ok:
+        await client.disconnect()
+        await safe_send(status.edit_text, card("shield", "🛡️", "Not Saved", "", html_escape(err)))
+        return
+    active_clients[phone] = client
+    await safe_send(status.edit_text, _saved_card(name, phone, uid))
+
+
+async def add_phone_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Conversation entry: 'ADD BY PHONE NUMBER'."""
+    q = update.callback_query
+    if await _need_access(q):
+        return MAIN_MENU
+    await q.answer()
+    ctx.user_data.pop("await", None)
+    await _cleanup_pending_login(ctx)
+    await safe_send(
+        q.message.reply_text,
+        card("add_phone", "📱", "Phone Number", "login with a code",
+             "Send the phone number with country code 👇\n"
+             "<i>Format</i> : <code>+8801XXXXXXXXX</code>\n\n"
+             "If the code does not arrive, use <b>Session String</b> or <b>QR Login</b> instead.\n"
+             "Send /cancel to abort."),
     )
     return WAIT_PHONE
 
 
+async def add_import_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Conversation entry: 'IMPORT FILE'."""
+    q = update.callback_query
+    if await _need_access(q):
+        return MAIN_MENU
+    await q.answer()
+    ctx.user_data.pop("await", None)
+    await safe_send(
+        q.message.reply_text,
+        card("add_import", "📥", "Import Accounts", "restore from a file",
+             "Send the exported <code>.json</code> file here 👇\n"
+             "<i>(the file you get from EXPORT)</i>\n\nSend /cancel to abort."),
+    )
+    return WAIT_IMPORT
+
+
+# ── QR login ────────────────────────────────────────────────────────────────
+_qr_tasks: dict = {}
+
+
+def _qr_png(url: str):
+    try:
+        import qrcode
+        buf = io.BytesIO()
+        qrcode.make(url).save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as e:
+        logging.warning(f"[QR] image unavailable: {e}")
+        return None
+
+
+def _qr_caption(first: bool = True) -> str:
+    return card(
+        "add_qr", "📷", "QR Login", "no code needed",
+        "<b>How to link</b>\n"
+        + bullets([
+            "Open Telegram on <b>another device</b> where the account is logged in",
+            "Go to <b>Settings → Devices → Link Desktop Device</b>",
+            "Scan this QR code",
+        ])
+        + "\n\nOn the same phone? Tap <b>Open in Telegram</b> below.\n"
+        "<i>The code refreshes automatically. Valid for 3 minutes.</i>",
+    )
+
+
+def _qr_kb(url: str) -> InlineKeyboardMarkup:
+    rows = [[ib("add_qr", "Open in Telegram", url=url, style="success")]] if url else []
+    rows.append([ib("cancel", "Cancel", "add:qrx", style="danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_qr(bot, chat_id: int, url: str):
+    png = _qr_png(url)
+    text = _qr_caption()
+    kb = _qr_kb(url)
+    try:
+        if png:
+            return await bot.send_photo(chat_id, photo=io.BytesIO(png), caption=text,
+                                        parse_mode="HTML", reply_markup=kb)
+        return await bot.send_message(
+            chat_id, text + f"\n\n<code>{html_escape(url)}</code>", parse_mode="HTML", reply_markup=kb
+        )
+    except BadRequest:
+        # some clients reject tg:// url buttons - fall back to a plain cancel button
+        kb = _qr_kb("")
+        if png:
+            return await bot.send_photo(chat_id, photo=io.BytesIO(png), caption=text,
+                                        parse_mode="HTML", reply_markup=kb)
+        return await bot.send_message(
+            chat_id, text + f"\n\n<code>{html_escape(url)}</code>", parse_mode="HTML", reply_markup=kb
+        )
+
+
+async def _qr_cancel(uid: int):
+    info = _qr_tasks.pop(uid, None)
+    if info:
+        t = info.get("task")
+        if t and not t.done():
+            t.cancel()
+
+
+async def _qr_flow(bot, chat_id: int, uid: int, ctx):
+    client = _new_client()
+    saved = False
+    msg = None
+    try:
+        await asyncio.wait_for(client.connect(), timeout=35)
+        qr = await client.qr_login()
+        msg = await _send_qr(bot, chat_id, qr.url)
+        deadline = time.monotonic() + 180
+        while True:
+            if time.monotonic() > deadline:
+                await bot.send_message(
+                    chat_id, "⌛ QR login timed out. Tap <b>ADD ACCOUNT</b> to try again.", parse_mode="HTML"
+                )
+                return
+            try:
+                await qr.wait(25)
+                break
+            except (asyncio.TimeoutError, TimeoutError):
+                await qr.recreate()
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+                msg = await _send_qr(bot, chat_id, qr.url)
+            except SessionPasswordNeededError:
+                fut = asyncio.get_running_loop().create_future()
+                _qr_tasks.setdefault(uid, {})["fut"] = fut
+                ctx.user_data["await"] = {"t": "qr2fa"}
+                await bot.send_message(
+                    chat_id,
+                    card("lock", "🔐", "Two-Step Verification", "password required",
+                         "This account has a 2FA password.\nSend it now 👇\n\nSend /cancel to abort."),
+                    parse_mode="HTML",
+                )
+                pw = await asyncio.wait_for(fut, timeout=120)
+                await client.sign_in(password=pw)
+                break
+        try:
+            if msg:
+                await msg.delete()
+        except Exception:
+            pass
+        me = await client.get_me()
+        phone = f"+{me.phone}" if getattr(me, "phone", None) else f"id{me.id}"
+        name = f"{me.first_name or ''} {me.last_name or ''}".strip() or phone
+        ok, err = _register_account(uid, phone, name, client.session.save())
+        if not ok:
+            await bot.send_message(chat_id, f"⚠️ {html_escape(err)}", parse_mode="HTML")
+            return
+        saved = True
+        active_clients[phone] = client
+        await bot.send_message(chat_id, _saved_card(name, phone, uid), parse_mode="HTML",
+                               reply_markup=main_kb(uid))
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logging.exception("[QR] login failed")
+        await bot.send_message(chat_id, f"❌ QR login failed: <code>{html_escape(type(e).__name__)}</code>",
+                               parse_mode="HTML")
+    finally:
+        ctx.user_data.pop("await", None) if (ctx.user_data.get("await") or {}).get("t") == "qr2fa" else None
+        _qr_tasks.pop(uid, None)
+        if not saved:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+
+async def add_qr_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if await _need_access(q):
+        return
+    await q.answer("📷 Preparing QR...")
+    await _cleanup_pending_login(ctx)
+    ctx.user_data.pop("await", None)
+    uid = q.from_user.id
+    await _qr_cancel(uid)
+    task = asyncio.create_task(_qr_flow(ctx.bot, q.message.chat_id, uid, ctx))
+    _qr_tasks[uid] = {"task": task}
+
+
+async def add_qr_cancel_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer("Cancelled")
+    await _qr_cancel(q.from_user.id)
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+
+
+async def await_qr2fa(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
+    msg = update.effective_message
+    info = _qr_tasks.get(update.effective_user.id) or {}
+    fut = info.get("fut")
+    pw = (msg.text or "").strip()
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    if fut and not fut.done():
+        fut.set_result(pw)
+
+
+# ─── PHONE LOGIN (OTP) ────────────────────────────────────────────────────────
 async def _cleanup_pending_login(ctx: ContextTypes.DEFAULT_TYPE, target_phone: str = None):
     phones_to_clean = set()
     prev_phone = ctx.user_data.pop("phone", None)
@@ -1616,32 +2059,29 @@ async def _cleanup_pending_login(ctx: ContextTypes.DEFAULT_TYPE, target_phone: s
                 pass
 
 
-def _describe_sent_code(sent_code) -> tuple[str, str]:
+def _describe_sent_code(sent_code) -> tuple:
     t = getattr(sent_code, "type", None)
     tname = type(t).__name__ if t is not None else "Unknown"
     if tname == "SentCodeTypeApp":
-        where = "Telegram App (777000)"
+        where = "Telegram app (chat “Telegram”)"
     elif tname == "SentCodeTypeSms":
         where = "SMS"
     elif tname == "SentCodeTypeCall":
-        where = "Phone Call"
+        where = "Phone call"
     elif tname in ("SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
-        where = "Missed / Flash Call"
+        where = "Missed / flash call"
     elif tname == "SentCodeTypeEmailCode":
-        pattern = getattr(t, "email_pattern", "registered email")
-        where = f"Email ({pattern})"
+        where = f"Email ({getattr(t, 'email_pattern', 'registered email')})"
     elif tname == "SentCodeTypeFragmentSms":
-        where = "Fragment (Anonymous Number)"
+        where = "Fragment (anonymous number)"
     elif tname in ("SentCodeTypeFirebaseAndroid", "SentCodeTypeFirebaseIos"):
-        where = "App / Firebase (নিচে Resend চাপুন)"
+        where = "App verification (tap Resend)"
     elif tname == "SentCodeTypeSetUpEmailRequired":
-        where = "Email Setup Required"
+        where = "Email setup required"
     else:
         where = tname
-
     nt = getattr(sent_code, "next_type", None)
-    nt_name = type(nt).__name__ if nt is not None else ""
-    return where, nt_name
+    return where, (type(nt).__name__ if nt is not None else "")
 
 
 def _resend_btn_label(next_t: str) -> str:
@@ -1659,12 +2099,31 @@ def _otp_inline_kb(can_resend: bool = True, next_t: str = "SentCodeTypeSms"):
     if can_resend:
         row.append(ib("resend", _resend_btn_label(next_t), "resend_otp", style="success"))
     row.append(ib("cancel", "Cancel", "cancel_otp", style="danger"))
-    return InlineKeyboardMarkup([row])
+    return InlineKeyboardMarkup([
+        row,
+        [ib("add_qr", "No code? QR Login", "add:qr", style="primary"),
+         ib("add_session", "Session String", "add:sess", style="primary")],
+    ])
+
+
+_OTP_HINTS = {
+    "SentCodeTypeApp": "The code was sent to the <b>Telegram app</b> of that number (chat “Telegram”). "
+                       "If it is not there, wait for the timer and tap <b>Resend</b>.",
+    "SentCodeTypeSms": "An SMS was requested. Some countries / networks block SMS for third-party logins — "
+                       "if it never arrives, use <b>QR Login</b> or <b>Session String</b> below.",
+    "SentCodeTypeCall": "Telegram will <b>call</b> the number — answer and listen to the code.",
+    "SentCodeTypeFlashCall": "Telegram placed a <b>missed call</b>: the last digits of the calling number are the code.",
+    "SentCodeTypeMissedCall": "Telegram placed a <b>missed call</b>: the last digits of the calling number are the code.",
+    "SentCodeTypeFirebaseAndroid": "Telegram asked for app verification. Tap <b>Resend</b>, or use <b>QR Login</b>.",
+    "SentCodeTypeFirebaseIos": "Telegram asked for app verification. Tap <b>Resend</b>, or use <b>QR Login</b>.",
+    "SentCodeTypeSetUpEmailRequired": "Telegram wants an email set up first. Use <b>QR Login</b> or <b>Session String</b>.",
+}
 
 
 async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
+    if not has_access(update):
         return ConversationHandler.END
+    uid = update.effective_user.id
     text = (update.message.text or "").strip()
     if is_menu_button(text):
         await _cleanup_pending_login(ctx)
@@ -1672,10 +2131,8 @@ async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if not API_ID or not API_HASH:
         await update.message.reply_text(
-            "❌ <b>API_ID / API_HASH missing!</b>\n"
-            "Environment Variables-এ সঠিক <code>API_ID</code> এবং <code>API_HASH</code> সেট করুন।",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
+            "❌ <b>API_ID / API_HASH missing!</b> Set them in the environment variables.",
+            parse_mode="HTML", reply_markup=main_kb(),
         )
         return MAIN_MENU
 
@@ -1686,34 +2143,28 @@ async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         phone = "+" + re.sub(r"\D", "", digits_and_plus)
 
     if len(re.sub(r"\D", "", phone)) < 7:
-        await update.message.reply_text(
-            "⚠️ সঠিক ফরম্যাটে নাম্বার দিন 👇\n"
-            "<b><i>Format</i></b> : <code>+8801XXXXXXXXX</code>\n\n"
-            "<b><i>Cancel</i></b> : /cancel",
-            parse_mode="HTML",
+        await safe_send(
+            update.message.reply_text,
+            "⚠️ Send a valid number 👇\n<i>Format</i> : <code>+8801XXXXXXXXX</code>\n\nSend /cancel to abort.",
         )
         return WAIT_PHONE
 
-    if phone in load_accounts():
-        await update.message.reply_text("⚠️ This number is already saved!", reply_markup=main_kb())
+    ex = load_accounts().get(phone)
+    if ex is not None:
+        mine = ex.get("owner") == uid or (is_admin_user(uid) and is_pool_acc(ex))
+        await update.message.reply_text(
+            "⚠️ This number is already saved." if mine else "⚠️ This number is registered by another user.",
+            reply_markup=main_kb(),
+        )
+        return MAIN_MENU
+    mx = max_own_accounts(uid)
+    if mx and len(user_accounts(uid)) >= mx:
+        await update.message.reply_text(f"⚠️ Account limit reached ({mx}). Remove one first.", reply_markup=main_kb())
         return MAIN_MENU
 
     await _cleanup_pending_login(ctx, phone)
     ctx.user_data["phone"] = phone
-
-    c = TelegramClient(
-        StringSession(),
-        API_ID,
-        API_HASH,
-        device_model="Desktop",
-        system_version="Windows 10",
-        app_version="5.6.3 x64",
-        lang_code="en",
-        system_lang_code="en-US",
-        connection_retries=5,
-        retry_delay=1,
-        timeout=30,
-    )
+    c = _new_client()
     try:
         await asyncio.wait_for(c.connect(), timeout=35)
         pending_clients[phone] = c
@@ -1725,130 +2176,65 @@ async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         where, next_t = _describe_sent_code(r)
         tname = type(getattr(r, "type", None)).__name__
-        logging.info(f"[OTP] {phone} → type={tname}, next={next_t}, timeout={timeout_sec}")
-
-        extra = ""
-        if tname == "SentCodeTypeApp":
-            if next_t:
-                extra = (
-                    f"\n💡 <i>কোডটি আপনার Telegram অ্যাপের <b>Telegram (777000)</b> চ্যাটে গেছে। "
-                    f"সেখানে না পেলে {timeout_sec} সেকেন্ড পর নিচের <b>Resend</b> বাটনে চাপুন।</i>\n"
-                )
-            else:
-                extra = (
-                    "\n⚠️ <i>কোডটি শুধুমাত্র Telegram অ্যাপের <b>Telegram (777000)</b> চ্যাটে পাঠানো হয়েছে "
-                    "(SMS fallback চালু নেই)। নাম্বারটি Telegram অ্যাপে লগইন থাকলে সেখান থেকে কোড নিন, "
-                    "নতুবা <b>BOT IMPORT</b> ব্যবহার করুন।</i>\n"
-                )
-        elif tname == "SentCodeTypeSms":
-            extra = (
-                "\n💡 <i>Telegram থেকে SMS রিকোয়েস্ট পাঠানো হয়েছে। বিদেশি নাম্বারে সার্ভার IP / 3rd-party API-এর কারণে "
-                "SMS না এলে নাম্বারটি আগে Telegram অ্যাপে লগইন করে সেখান থেকে কোড নিন।</i>\n"
-            )
-        elif tname in ("SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
-            extra = (
-                "\n📞 <i>Telegram আপনার নাম্বারে একটি <b>Missed Call</b> দিয়েছে। "
-                "কল আসা নাম্বারটির শেষের ডিজিটগুলোই (সাধারণত শেষ ৫টি সংখ্যা) আপনার কোড।</i>\n"
-            )
-        elif tname == "SentCodeTypeCall":
-            extra = (
-                "\n📞 <i>Telegram থেকে আপনার নাম্বারে <b>Phone Call</b> যাবে — কল রিসিভ করে কোডটি শুনুন।</i>\n"
-            )
-        elif tname in ("SentCodeTypeFirebaseAndroid", "SentCodeTypeFirebaseIos"):
-            extra = (
-                "\n⚠️ <i>Telegram মোবাইল অ্যাপ ভেরিফিকেশন (Firebase) চেয়েছে। "
-                "নিচের <b>Resend</b> বাটন কাজ না করলে নাম্বারটি আগে অফিশিয়াল অ্যাপে লগইন করুন।</i>\n"
-            )
-        elif tname == "SentCodeTypeSetUpEmailRequired":
-            extra = (
-                "\n⚠️ <i>Telegram এই নাম্বারের জন্য প্রথমে অফিশিয়াল অ্যাপে Email সেটআপ চায়।</i>\n"
-            )
-
-        await update.message.reply_text(
-            f"📨 <b>OTP SENT!</b>\n\n"
-            f"📍 <b>Delivery</b> : <code>{html_escape(where)}</code>\n"
-            f"{extra}\n"
-            f"Enter the code below 👇\n"
-            f"<i>(টিপস: টেলিগ্রামে কোড লিখলে যেন এক্সপায়ার না হয়, চাইলে স্পেস দিয়ে লিখুন যেমন <code>1 2 3 4 5</code>)</i>\n\n"
-            f"<b><i>Cancel</i></b> : /cancel",
-            parse_mode="HTML",
+        logging.info(f"[OTP] {phone} -> type={tname}, next={next_t}, timeout={timeout_sec}")
+        hint = _OTP_HINTS.get(tname, "")
+        body = (
+            tree([("Delivery", html_escape(where)), ("Number", f"<code>{html_escape(phone)}</code>")])
+            + (f"\n💡 <i>{hint}</i>\n" if hint else "\n")
+            + "\nEnter the code below 👇\n"
+            "<i>Tip: write it with spaces, e.g. <code>1 2 3 4 5</code>, so Telegram does not expire it.</i>\n\n"
+            "Send /cancel to abort."
+        )
+        await safe_send(
+            update.message.reply_text,
+            card("add_phone", "📨", "Code Sent", "check your Telegram", body),
             reply_markup=_otp_inline_kb(can_resend=bool(next_t), next_t=next_t),
         )
         return WAIT_CODE
     except PhoneNumberInvalidError:
-        await update.message.reply_text(
-            "❌ নাম্বারটি সঠিক নয় (<code>PHONE_NUMBER_INVALID</code>)। কান্ট্রি কোডসহ সঠিক নাম্বার দিন।",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+        err = "❌ That phone number is not valid (<code>PHONE_NUMBER_INVALID</code>). Include the country code."
     except PhoneNumberBannedError:
-        await update.message.reply_text(
-            "🚫 এই নাম্বারটি Telegram থেকে Ban করা হয়েছে (<code>PHONE_NUMBER_BANNED</code>)।",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+        err = "🚫 This number is banned by Telegram (<code>PHONE_NUMBER_BANNED</code>)."
     except SendCodeUnavailableError:
-        await update.message.reply_text(
-            "⚠️ Telegram এই নাম্বারের জন্য এই সার্ভার/API থেকে কোড পাঠানো বন্ধ রেখেছে (<code>SEND_CODE_UNAVAILABLE</code>)।\n\n"
-            "💡 আগে অফিশিয়াল Telegram অ্যাপে লগইন করে আবার চেষ্টা করুন অথবা <b>BOT IMPORT</b> ব্যবহার করুন।",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+        err = ("⚠️ Telegram will not send a code for this number from this server "
+               "(<code>SEND_CODE_UNAVAILABLE</code>).\nUse <b>QR Login</b> or <b>Session String</b> instead.")
     except FloodWaitError as e:
-        await update.message.reply_text(
-            f"⏳ Please wait {e.seconds} seconds and try again.",
-            reply_markup=main_kb(),
-        )
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+        err = f"⏳ Too many attempts. Wait <b>{e.seconds}</b> seconds and try again."
     except asyncio.TimeoutError:
-        logging.warning(f"[OTP] send_code_request timed out for {phone}")
-        await update.message.reply_text(
-            "⏳ Telegram সার্ভারের সাথে কানেক্ট হতে সময় বেশি লাগছে (Timeout)। কিছুক্ষণ পর আবার চেষ্টা করুন।",
-            reply_markup=main_kb(),
-        )
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+        err = "⏳ Telegram took too long to answer (timeout). Please try again in a moment."
     except Exception as e:
         logging.exception(f"[OTP] send_code_request failed for {phone}")
-        err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-        await update.message.reply_text(
-            f"❌ Error: <code>{html_escape(err_msg)}</code>",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+        err = f"❌ Error: <code>{html_escape(type(e).__name__)}: {html_escape(str(e))}</code>"
+    await safe_send(
+        update.message.reply_text,
+        err + "\n\n💡 <i>No code? Try <b>ADD ACCOUNT → QR Login</b> or <b>Session String</b>.</i>",
+        reply_markup=main_kb(),
+    )
+    await _cleanup_pending_login(ctx, phone)
+    return MAIN_MENU
 
 
 async def resend_otp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if not is_admin_user(q.from_user.id):
-        await q.answer("⛔ Only owner/admin!", show_alert=True)
+    if not has_access_uid(q.from_user.id):
+        await q.answer("⛔ Access required", show_alert=True)
         return WAIT_CODE
 
     phone = ctx.user_data.get("phone")
     code_hash = ctx.user_data.get("code_hash")
     client = pending_clients.get(phone)
     if not phone or not code_hash or not client:
-        await q.answer("❌ Session expired. Please try Add Account again.", show_alert=True)
+        await q.answer("❌ Session expired. Start ADD ACCOUNT again.", show_alert=True)
         await _cleanup_pending_login(ctx, phone)
         return MAIN_MENU
 
     timeout = ctx.user_data.get("code_timeout", 60)
     elapsed = time.monotonic() - ctx.user_data.get("code_sent_at", 0)
     if elapsed < timeout:
-        wait_left = int(timeout - elapsed) + 1
-        await q.answer(f"⏳ অনুগ্রহ করে আর {wait_left} সেকেন্ড অপেক্ষা করে আবার চাপুন।", show_alert=True)
+        await q.answer(f"⏳ Please wait {int(timeout - elapsed) + 1} more seconds, then tap again.", show_alert=True)
         return WAIT_CODE
 
-    await q.answer("🔄 Resending OTP...")
+    await q.answer("🔄 Resending code...")
     try:
         if not client.is_connected():
             await asyncio.wait_for(client.connect(), timeout=30)
@@ -1856,59 +2242,40 @@ async def resend_otp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["code_hash"] = r.phone_code_hash
         ctx.user_data["code_timeout"] = getattr(r, "timeout", 60) or 60
         ctx.user_data["code_sent_at"] = time.monotonic()
-
         where, next_t = _describe_sent_code(r)
         tname = type(getattr(r, "type", None)).__name__
-        logging.info(f"[OTP-RESEND] {phone} → type={tname}, next={next_t}")
-
-        extra = ""
-        if tname in ("SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
-            extra = (
-                "\n📞 <i>Missed Call আসা নাম্বারের শেষের ডিজিটগুলো (সাধারণত শেষ ৫টি সংখ্যা) কোড হিসেবে দিন।</i>\n"
-            )
-        elif tname == "SentCodeTypeCall":
-            extra = "\n📞 <i>কল রিসিভ করে ভয়েস কোডটি শুনুন।</i>\n"
-
-        await q.message.reply_text(
-            f"🔄 <b>OTP RESENT!</b>\n\n"
-            f"📍 <b>Delivery</b> : <code>{html_escape(where)}</code>\n"
-            f"{extra}\n"
-            f"Enter the code below 👇\n"
-            f"<i>(স্পেস দিয়ে লিখতে পারেন, যেমন <code>1 2 3 4 5</code>)</i>",
-            parse_mode="HTML",
+        hint = _OTP_HINTS.get(tname, "")
+        await safe_send(
+            q.message.reply_text,
+            card("add_phone", "🔄", "Code Resent", "check again",
+                 tree([("Delivery", html_escape(where))])
+                 + (f"\n💡 <i>{hint}</i>\n" if hint else "\n")
+                 + "\nEnter the code below 👇"),
             reply_markup=_otp_inline_kb(can_resend=bool(next_t), next_t=next_t),
         )
         return WAIT_CODE
     except SendCodeUnavailableError:
-        await q.message.reply_text(
-            "⚠️ Telegram এই নাম্বারের জন্য SMS/Call রিসেন্ড অপশন দেয়নি (<code>SEND_CODE_UNAVAILABLE</code>)।\n"
-            "যদি Telegram অ্যাপে (777000) কোড এসে থাকে, তবে এখনও কোডটি এখানে দিতে পারবেন।",
-            parse_mode="HTML",
+        await safe_send(
+            q.message.reply_text,
+            "⚠️ Telegram offers no more delivery methods for this number.\n"
+            "If a code already arrived in the Telegram app you can still enter it, "
+            "or use <b>QR Login</b> / <b>Session String</b>.",
             reply_markup=_otp_inline_kb(can_resend=False),
         )
         return WAIT_CODE
     except PhoneCodeExpiredError:
-        await q.message.reply_text(
-            "❌ কোডটির মেয়াদ শেষ হয়ে গেছে। আবার <b>➕ ADD ACCOUNT</b> থেকে চেষ্টা করুন।",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
+        await safe_send(q.message.reply_text, "❌ The code expired. Start <b>ADD ACCOUNT</b> again.",
+                        reply_markup=main_kb())
         await _cleanup_pending_login(ctx, phone)
         return MAIN_MENU
     except FloodWaitError as e:
-        await q.message.reply_text(
-            f"⏳ Telegram FloodWait: {e.seconds} সেকেন্ড পর আবার চেষ্টা করুন।",
-            reply_markup=_otp_inline_kb(can_resend=True),
-        )
+        await q.message.reply_text(f"⏳ Flood wait: try again in {e.seconds} seconds.",
+                                   reply_markup=_otp_inline_kb(can_resend=True))
         return WAIT_CODE
     except Exception as e:
         logging.exception(f"[OTP-RESEND] failed for {phone}")
-        err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-        await q.message.reply_text(
-            f"❌ Resend failed: <code>{html_escape(err_msg)}</code>",
-            parse_mode="HTML",
-            reply_markup=main_kb(),
-        )
+        await safe_send(q.message.reply_text, f"❌ Resend failed: <code>{html_escape(type(e).__name__)}</code>",
+                        reply_markup=main_kb())
         await _cleanup_pending_login(ctx, phone)
         return MAIN_MENU
 
@@ -1926,7 +2293,7 @@ async def cancel_otp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def got_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
+    if not has_access(update):
         return ConversationHandler.END
     text = (update.message.text or "").strip()
     if is_menu_button(text):
@@ -1936,53 +2303,42 @@ async def got_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     phone = ctx.user_data.get("phone")
     client = pending_clients.get(phone)
     if not client:
-        await update.message.reply_text("❌ Session expired. Please /start again.", reply_markup=main_kb())
+        await update.message.reply_text("❌ Session expired. Start ADD ACCOUNT again.", reply_markup=main_kb())
         return MAIN_MENU
 
     code = re.sub(r"\D", "", text)
     if not code:
-        await update.message.reply_text(
-            "⚠️ শুধুমাত্র সংখ্যার কোড দিন (যেমন <code>1 2 3 4 5</code>)।",
-            parse_mode="HTML",
-        )
+        await safe_send(update.message.reply_text, "⚠️ Send the numeric code only (e.g. <code>1 2 3 4 5</code>).")
         return WAIT_CODE
 
     try:
         if not client.is_connected():
             await client.connect()
-        await client.sign_in(
-            phone,
-            code,
-            phone_code_hash=ctx.user_data["code_hash"],
-        )
-        return await _save_account(update, ctx, client, phone)
+        await client.sign_in(phone, code, phone_code_hash=ctx.user_data["code_hash"])
+        return await _save_phone_account(update, ctx, client, phone)
     except SessionPasswordNeededError:
-        await update.message.reply_text(
-            "🔐 <b>TWO-FACTOR AUTH</b>\n\n"
-            "Your account has 2FA enabled.\n\n"
-            "Enter your password below 👇\n\n"
-            "<b><i>Cancel</i></b> : /cancel",
-            parse_mode="HTML",
+        await safe_send(
+            update.message.reply_text,
+            card("lock", "🔐", "Two-Step Verification", "password required",
+                 "This account has 2FA enabled.\nEnter the password below 👇\n\nSend /cancel to abort."),
         )
         return WAIT_2FA
     except PhoneCodeInvalidError:
-        await update.message.reply_text(
-            "❌ কোডটি ভুল হয়েছে। সঠিক কোডটি আবার লিখুন 👇",
-            reply_markup=_otp_inline_kb(can_resend=True),
-        )
+        await update.message.reply_text("❌ Wrong code. Enter the correct code 👇",
+                                        reply_markup=_otp_inline_kb(can_resend=True))
         return WAIT_CODE
     except PhoneCodeExpiredError:
-        await update.message.reply_text("❌ Code is expired. Please try again.", reply_markup=main_kb())
+        await update.message.reply_text("❌ The code expired. Please try again.", reply_markup=main_kb())
         await _cleanup_pending_login(ctx, phone)
         return MAIN_MENU
     except Exception as e:
-        await update.message.reply_text(f"❌ Error: {e}", reply_markup=main_kb())
+        await update.message.reply_text(f"❌ Error: {type(e).__name__}", reply_markup=main_kb())
         await _cleanup_pending_login(ctx, phone)
         return MAIN_MENU
 
 
 async def got_2fa(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
+    if not has_access(update):
         return ConversationHandler.END
     text = (update.message.text or "").strip()
     if is_menu_button(text):
@@ -1995,123 +2351,110 @@ async def got_2fa(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Session expired.", reply_markup=main_kb())
         return MAIN_MENU
     try:
+        await update.message.delete()
+    except Exception:
+        pass
+    try:
         await client.sign_in(password=text)
-        return await _save_account(update, ctx, client, phone)
+        return await _save_phone_account(update, ctx, client, phone)
     except Exception as e:
-        await update.message.reply_text(f"❌ Wrong password: {e}", reply_markup=main_kb())
+        await update.effective_chat.send_message(f"❌ Wrong password ({type(e).__name__}).", reply_markup=main_kb())
         await _cleanup_pending_login(ctx, phone)
         return MAIN_MENU
 
 
-async def _save_account(update, ctx, client, phone):
+async def _save_phone_account(update, ctx, client, phone):
+    uid = update.effective_user.id
     me = await client.get_me()
     name = f"{me.first_name or ''} {me.last_name or ''}".strip() or phone
-    accs = load_accounts()
-    accs[phone] = {"name": name, "session": client.session.save()}
-    save_accounts(accs)
+    ok, err = _register_account(uid, phone, name, client.session.save())
+    if not ok:
+        await update.effective_chat.send_message(f"⚠️ {html_escape(err)}", parse_mode="HTML", reply_markup=main_kb())
+        await _cleanup_pending_login(ctx, phone)
+        return MAIN_MENU
     active_clients[phone] = client
     pending_clients.pop(phone, None)
-    ctx.user_data.pop("phone", None)
-    ctx.user_data.pop("code_hash", None)
-    ctx.user_data.pop("code_timeout", None)
-    ctx.user_data.pop("code_sent_at", None)
-    await update.message.reply_text(
-        f"✅ <b>ACCOUNT SAVED!</b>\n\n"
-        f"👤 <b>Name</b> : {html_escape(name)}\n"
-        f"📱 <b>Phone</b> : <code>{html_escape(phone)}</code>\n"
-        f"📊 <b>Total Accounts</b> : {len(accs)}",
-        parse_mode="HTML",
-        reply_markup=main_kb(),
-    )
+    for k in ("phone", "code_hash", "code_timeout", "code_sent_at"):
+        ctx.user_data.pop(k, None)
+    await safe_send(update.effective_chat.send_message, _saved_card(name, phone, uid), reply_markup=main_kb())
     return MAIN_MENU
 
 
 # ─── ALL ACCOUNT ──────────────────────────────────────────────────────────────
 async def show_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    accs = load_accounts()
-    if not accs:
-        await update.message.reply_text("🗄️ No accounts saved yet.", reply_markup=main_kb())
+    uid = update.effective_user.id
+    mode = effective_mode(uid)
+
+    # normal user running the shared pool: summary only (no phone numbers)
+    if mode == "shared" and not is_admin_user(uid):
+        pool = pool_accounts()
+        busy = sum(1 for p in pool if p in live_state and live_state[p].get("owner_chat") != uid)
+        await safe_send(
+            update.message.reply_text,
+            card("all_account", "🗄️", "Shared Pool", "shared access",
+                 tree([("Accounts", str(len(pool))), ("Busy now", str(busy)),
+                       ("Free now", str(max(len(pool) - busy, 0)))])
+                 + "\nUse <b>ACCESS KEY → SWITCH ACCESS</b> to see your own accounts."),
+            reply_markup=main_kb(),
+        )
         return MAIN_MENU
 
-    lines = ["🗄️ <b>ALL ACCOUNTS</b>\n"]
+    accs = manageable_accounts(uid)
+    if not accs:
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
+        return MAIN_MENU
+
+    lines = []
     for i, (ph, info) in enumerate(accs.items(), 1):
-        status = " 🟢 <i>(Live)</i>" if ph in live_state else ""
-        lines.append(
-            f"<b>#{i}</b> 👤 {html_escape(info['name'])}{status}\n"
-            f"     📱 <code>{html_escape(ph)}</code>\n"
-        )
-    lines.append(f"📊 <b>Total</b> : {len(accs)} Accounts")
-
-    buttons = [
-        [ib("remove", f"Remove {ph}", f"remove:{ph}", style="danger")]
-        for ph in accs
-    ]
-    buttons.append([ib("remove", "Remove All Accounts", "remove_all", style="danger")])
-
-    await update.message.reply_text(
-        "\n".join(lines),
-        parse_mode="HTML",
+        status = " 🟢 <i>(in call)</i>" if ph in live_state else ""
+        lines.append(f"<b>#{i}</b> {html_escape(info.get('name', ph))}{status}\n"
+                     f"     📱 <code>{html_escape(ph)}</code>")
+    body = tree([("Total", str(len(accs)))]) + "\n" + "\n".join(lines[:40])
+    if len(lines) > 40:
+        body += f"\n… and {len(lines) - 40} more"
+    buttons = [[ib("remove", f"Remove {ph}", f"remove:{ph}", style="danger")] for ph in list(accs)[:20]]
+    buttons.append([ib("export", "Export", "acc:export", style="primary"),
+                    ib("remove", "Remove All", "remove_all", style="danger")])
+    await safe_send(
+        update.message.reply_text,
+        card("all_account", "🗄️", "All Accounts", "personal access" if not is_admin_user(uid) else "shared pool", body),
         reply_markup=InlineKeyboardMarkup(buttons),
     )
     return MAIN_MENU
 
 
-# ─── BOT EXPORT / BOT IMPORT ──────────────────────────────────────────────────
-async def export_accounts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return ConversationHandler.END
-    accs = load_accounts()
+# ─── EXPORT / IMPORT ──────────────────────────────────────────────────────────
+async def export_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
+        return
+    accs = {p: {"name": i.get("name", p), "session": i.get("session", "")}
+            for p, i in manageable_accounts(uid).items()}
     if not accs:
-        await update.message.reply_text(
-            "📤 No accounts saved yet to export.",
-            reply_markup=main_kb(),
-        )
-        return MAIN_MENU
-
+        await q.answer("Nothing to export yet.", show_alert=True)
+        return
+    await q.answer("📤 Preparing file...")
     data = json.dumps(accs, indent=2, ensure_ascii=False).encode("utf-8")
-    filename = (
-        f"ba-vc-joiner-accounts-{len(accs)}-"
-        f"{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+    fname = f"ba-vc-joiner-accounts-{len(accs)}-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+    await q.message.reply_document(
+        document=io.BytesIO(data), filename=fname,
+        caption=f"📤 Exported {len(accs)} accounts.\n⚠️ Contains session strings — keep it private.",
+        reply_markup=main_kb(uid),
     )
-    await update.message.reply_document(
-        document=io.BytesIO(data),
-        filename=filename,
-        caption=(
-            f"📤 Exported <b>{len(accs)}</b> accounts.\n"
-            "⚠️ This file contains session strings — keep it private."
-        ),
-        parse_mode="HTML",
-        reply_markup=main_kb(),
-    )
-    return MAIN_MENU
-
-
-async def import_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return ConversationHandler.END
-    n = len(load_accounts())
-    await update.message.reply_text(
-        "📥 <b>BOT IMPORT</b>\n\n"
-        f"Already saved : <b>{n}</b> accounts\n\n"
-        "Send the exported <code>.json</code> file here 👇\n"
-        "(Export button থেকে পাওয়া ফাইল)\n\n"
-        "<b><i>Cancel</i></b> : /cancel",
-        parse_mode="HTML",
-    )
-    return WAIT_IMPORT
 
 
 async def got_import_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
+    if not has_access(update):
         return ConversationHandler.END
+    uid = update.effective_user.id
     if update.message and update.message.text and is_menu_button(update.message.text):
         return await menu_handler(update, ctx)
 
     doc = update.message.document if update.message else None
     if not doc:
-        await update.message.reply_text(
-            "⚠️ Please upload the exported .json file, or /cancel to go back."
-        )
+        await update.message.reply_text("⚠️ Please upload the exported .json file, or send /cancel.")
         return WAIT_IMPORT
 
     try:
@@ -2122,58 +2465,176 @@ async def got_import_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         entries, invalid = parse_import_data(data)
     except Exception as e:
         await update.message.reply_text(
-            f"❌ Could not read that file: {e}\n"
-            "Please upload the file exported from BOT EXPORT.",
+            f"❌ Could not read that file ({type(e).__name__}). Upload the file made by EXPORT.",
             reply_markup=main_kb(),
         )
         return MAIN_MENU
 
     if not entries:
-        await update.message.reply_text(
-            "⚠️ No valid accounts found in this file.",
-            reply_markup=main_kb(),
-        )
+        await update.message.reply_text("⚠️ No valid accounts found in this file.", reply_markup=main_kb())
         return MAIN_MENU
 
     accs = load_accounts()
-    added = 0
-    skipped = 0
+    added = skipped = over = 0
+    mx = max_own_accounts(uid)
+    own_now = len(user_accounts(uid))
     for phone, info in entries.items():
         if phone in accs:
             skipped += 1
             continue
-        accs[phone] = info
+        if not is_admin_user(uid) and mx and own_now >= mx:
+            over += 1
+            continue
+        entry = {"name": info["name"], "session": info["session"], "owner": uid}
+        if is_admin_user(uid):
+            entry["pool"] = True
+        else:
+            own_now += 1
+        accs[phone] = entry
         added += 1
-
     if added:
         save_accounts(accs)
+        log_event(f"📥 imported {added} accounts", uid)
 
-    await update.message.reply_text(
-        "✅ <b>BOT IMPORT DONE</b>\n\n"
-        f"✅ <b>Added</b> : {added} accounts\n"
-        f"⏭️ <b>Already saved</b> : {skipped} accounts\n"
-        f"❌ <b>Invalid</b> : {invalid} accounts\n"
-        f"📊 <b>Total now</b> : {len(accs)} accounts",
-        parse_mode="HTML",
+    await safe_send(
+        update.message.reply_text,
+        card("add_import", "📥", "Import Done", "accounts restored",
+             tree([("Added", str(added)), ("Already saved", str(skipped)),
+                   ("Over limit", str(over)), ("Invalid", str(invalid)),
+                   ("Your Accounts", account_count_text(uid))])),
         reply_markup=main_kb(),
     )
     return MAIN_MENU
 
 
-# ─── JOIN LIVE FLOW (100% matching screenshot) ────────────────────────────────
+# ─── REMOVE ACCOUNT CALLBACKS ─────────────────────────────────────────────────
+async def remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    phone = q.data.split(":", 1)[1]
+    if not has_access_uid(uid) or not can_manage_acc(uid, phone):
+        await q.answer("⛔ Not allowed", show_alert=True)
+        return
+    await q.answer()
+    info = load_accounts().get(phone)
+    if not info:
+        await q.edit_message_text("⚠️ Account not found.")
+        return
+    await safe_send(
+        q.edit_message_text,
+        card("remove", "🗑️", "Confirm Remove", "this cannot be undone",
+             tree([("Name", html_escape(info.get("name", phone))), ("Phone", f"<code>{html_escape(phone)}</code>")])
+             + "\nRemove this account?"),
+        reply_markup=InlineKeyboardMarkup([[
+            ib("confirm", "Yes, Remove", f"confirm_remove:{phone}", style="success"),
+            ib("cancel", "Cancel", "cancel_remove", style="danger"),
+        ]]),
+    )
+
+
+async def remove_all_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
+        return
+    await q.answer()
+    n = len(manageable_accounts(uid))
+    await safe_send(
+        q.edit_message_text,
+        card("remove", "🗑️", "Confirm Remove All", "this cannot be undone",
+             f"This will remove all <b>{n}</b> accounts permanently."),
+        reply_markup=InlineKeyboardMarkup([[
+            ib("confirm", "Yes, Remove All", "confirm_remove_all", style="success"),
+            ib("cancel", "Cancel", "cancel_remove", style="danger"),
+        ]]),
+    )
+
+
+async def _purge_account_runtime(phone: str):
+    _stop_watchdog(phone)
+    _drop_engine(phone)
+    live_state.pop(phone, None)
+    live_handlers.pop(phone, None)
+    client = active_clients.pop(phone, None)
+    if client:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def confirm_remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    phone = q.data.split(":", 1)[1]
+    if not has_access_uid(uid) or not can_manage_acc(uid, phone):
+        await q.answer("⛔ Not allowed", show_alert=True)
+        return
+    await q.answer()
+    accs = load_accounts()
+    info = accs.pop(phone, None)
+    if info is None:
+        await q.edit_message_text("⚠️ Account not found.")
+        return
+    await _purge_account_runtime(phone)
+    save_accounts(accs)
+    log_event(f"🗑️ account {info.get('name', phone)} removed", uid)
+    await safe_send(
+        q.edit_message_text,
+        card("ok", "✅", "Account Removed", "done",
+             tree([("Removed", html_escape(info.get("name", phone))),
+                   ("Your Accounts", account_count_text(uid))])),
+    )
+
+
+async def confirm_remove_all_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
+        return
+    await q.answer()
+    mine = manageable_accounts(uid)
+    accs = load_accounts()
+    for phone in list(mine):
+        await _purge_account_runtime(phone)
+        accs.pop(phone, None)
+    save_accounts(accs)
+    log_event(f"🗑️ removed {len(mine)} accounts", uid)
+    await safe_send(
+        q.edit_message_text,
+        card("ok", "✅", "All Accounts Removed", "done", f"Removed <b>{len(mine)}</b> accounts."),
+    )
+
+
+async def cancel_remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await q.edit_message_text("❌ Cancelled.")
+
+
+# ─── JOIN LIVE FLOW ───────────────────────────────────────────────────────────
 async def live_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not load_accounts():
-        await update.message.reply_text(_no_accounts_msg(), reply_markup=main_kb())
+    uid = update.effective_user.id
+    ctx.user_data.pop("await", None)
+    if not accounts_for(uid):
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
 
-    await update.message.reply_text(
-        f"{ce('cam', '🎥')} <b>Send Live Link</b>\n\n"
-        "Live link বা @username দিন\n\n"
-        "<b><i>Public</i></b> : @channelname or\n"
-        "<u>channelname</u>\n"
-        "<b><i>Private</i></b> : t.me/+xxxxxxxx\n\n"
-        "<b><i>Cancel</i></b> : /cancel",
-        parse_mode="HTML",
+    await safe_send(
+        update.message.reply_text,
+        card(
+            "cam", "🎧", "Voice Join", "join a live voice chat",
+            "Send the username or Chat ID.\n\n"
+            + bullets([
+                "<b>Public</b> : @username or https://t.me/username",
+                "<b>Private</b> : Chat ID (e.g. <code>-1001234567890</code>) or https://t.me/c/1234567890",
+                "<b>Invite link</b> : https://t.me/+xxxxxxxx",
+            ])
+            + "\n\n⚠️ For private groups / channels the accounts must be members first — "
+              "use <b>JOIN CH/GRP</b> if needed.\n\nSend /cancel to abort.",
+        ),
     )
     return WAIT_LINK
 
@@ -2181,17 +2642,18 @@ async def live_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access(update):
         return ConversationHandler.END
+    uid = update.effective_user.id
     link = (update.message.text or "").strip()
     if is_menu_button(link):
         return await menu_handler(update, ctx)
 
     ctx.user_data["live_link"] = link
-    accs = load_accounts()
+    accs = accounts_for(uid)
     if not accs:
-        await update.message.reply_text("❌ No accounts saved.", reply_markup=main_kb())
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
 
-    status_msg = await update.message.reply_text("⏳ Checking & joining group...")
+    status_msg = await update.message.reply_text("⏳ Checking the target and joining...")
     joined_phones = []
     resolved_entities = {}
     errors = []
@@ -2201,42 +2663,48 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             client = await get_client(phone, info["session"])
             entity = await _resolve_and_join(client, link)
             if entity is None:
-                errors.append(f"{phone}: Invalid link or no access")
+                errors.append(f"{phone}: invalid link or no access")
                 continue
             joined_phones.append(phone)
             resolved_entities[phone] = entity
         except FloodWaitError as e:
             errors.append(f"{phone}: FloodWait {e.seconds}s")
+            _incident("flood", phone, f"FloodWait {e.seconds}s")
         except Exception as e:
             errors.append(f"{phone}: {type(e).__name__}: {e}")
 
     if not joined_phones:
         detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 5)) or "• Unknown error"
-        await status_msg.edit_text(
-            f"❌ কোনো account group এ join করতে পারেনি।\n\n🔎 <b>Reason:</b>\n{detail}",
-            parse_mode="HTML",
+        await safe_send(
+            status_msg.edit_text,
+            card("shield", "🛡️", "Join Failed", "no account could enter the target",
+                 f"🔎 <b>Reason</b>\n{detail}"),
         )
         return MAIN_MENU
 
     chat_now = update.effective_chat.id
     eligible = [p for p in joined_phones if _phone_free(p, chat_now)]
-    lim = user_limit(update.effective_user.id)
+    lim = user_limit(uid)
     if lim:
         eligible = eligible[:lim]
     if not eligible:
-        await status_msg.edit_text(
-            "⚠️ সব account এখন অন্য Live-এ ব্যস্ত আছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
+        await safe_send(
+            status_msg.edit_text,
+            card("shield", "🛡️", "Accounts Busy", "all accounts are in another live",
+                 "Every available account is busy right now. Please try again in a moment."),
         )
         return MAIN_MENU
 
     ctx.user_data["live_group_phones"] = eligible
     ctx.user_data["live_entities"] = resolved_entities
 
-    await status_msg.edit_text(
-        f"{ce('ok', '✅')} {len(joined_phones)} account group এ join হয়েছে।\n\n"
-        f"কতটি দিয়ে VC-তে Join করাবেন? (1-{len(eligible)})\n\n"
-        f"<b><i>Cancel</i></b> : /cancel",
-        parse_mode="HTML",
+    await safe_send(
+        status_msg.edit_text,
+        card("ok", "✅", "Target Ready", "choose how many accounts",
+             tree([("Entered target", f"{len(joined_phones)} accounts"),
+                   ("Available for VC", str(len(eligible)))])
+             + f"\nHow many accounts should join the voice chat? <b>(1-{len(eligible)})</b>\n\n"
+               "Send /cancel to abort."),
     )
     return WAIT_COUNT
 
@@ -2248,39 +2716,39 @@ async def got_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_menu_button(text):
         return await menu_handler(update, ctx)
 
-    group_phones = ctx.user_data.get("live_group_phones") or list(load_accounts().keys())
+    uid = update.effective_user.id
+    group_phones = ctx.user_data.get("live_group_phones") or list(accounts_for(uid).keys())
     max_n = len(group_phones)
     try:
         n = int(text)
         if not 1 <= n <= max_n:
             raise ValueError
     except ValueError:
-        await update.message.reply_text(
-            f"⚠️ সঠিক সংখ্যা লিখুন (1-{max_n})\n\n<b><i>Cancel</i></b> : /cancel",
-            parse_mode="HTML",
-        )
+        await safe_send(update.message.reply_text,
+                        f"⚠️ Send a valid number (1-{max_n}).\n\nSend /cancel to abort.")
         return WAIT_COUNT
 
     ctx.user_data["join_count"] = n
     return await _do_join(update, ctx)
 
 
+def _join_progress(title: str, done: int, total: int) -> str:
+    bar, pct = _progress_bar(done, total)
+    return card("bolt", "⏳", title, "please wait",
+                tree([("Joined", f"{done} / {total}")]) + f"\n{bar} {pct}%")
+
+
 async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
     link = ctx.user_data["live_link"]
     count = ctx.user_data["join_count"]
     accs = load_accounts()
-    group_phones = ctx.user_data.get("live_group_phones") or list(accs.keys())
+    group_phones = ctx.user_data.get("live_group_phones") or list(accounts_for(uid).keys())
     entities_map = ctx.user_data.get("live_entities") or {}
     phones = group_phones[:count]
     chat_id = update.effective_chat.id
 
-    bar0, pct0 = _progress_bar(0, count)
-    msg = await update.message.reply_text(
-        f"⏳ <b>Joining Live VC...</b>\n\n"
-        f"<b>Joined</b> : 0 / {count}\n\n"
-        f"{bar0} {pct0}%",
-        parse_mode="HTML",
-    )
+    msg = await safe_send(update.message.reply_text, _join_progress("Joining Live VC", 0, count))
 
     joined = []
     calls_map = {}
@@ -2294,7 +2762,7 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             client = await get_client(phone, info["session"])
             entity = entities_map.get(phone) or await _resolve_and_join(client, link)
             if entity is None:
-                errors.append(f"{phone}: Could not resolve link/invite")
+                errors.append(f"{phone}: could not resolve the link")
                 continue
 
             call = None
@@ -2312,7 +2780,7 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     call = None
 
             if call is None:
-                errors.append("No active live/voice chat found — please start the live first")
+                errors.append("No active live / voice chat found — start the live first")
                 continue
 
             me = await client.get_me()
@@ -2331,82 +2799,87 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "client": client,
                 "me": me,
                 "owner_chat": chat_id,
+                "since": time.time(),
+                "rejoins": 0,
+                "name": info.get("name", phone),
             }
             live_state[phone] = state
             _start_watchdog(phone, state)
             calls_map[phone] = call
             joined.append(phone)
-            logging.info(f"[{phone}] ✅ Joined live via REAL UDP engine")
+            logging.info(f"[{phone}] joined live via UDP engine")
 
-            # Live progress update
             if len(joined) < count:
-                bar_i, pct_i = _progress_bar(len(joined), count)
                 try:
-                    await msg.edit_text(
-                        f"⏳ <b>Joining Live VC...</b>\n\n"
-                        f"<b>Joined</b> : {len(joined)} / {count}\n\n"
-                        f"{bar_i} {pct_i}%",
-                        parse_mode="HTML",
-                    )
+                    await safe_send(msg.edit_text, _join_progress("Joining Live VC", len(joined), count))
                 except Exception:
                     pass
 
         except NoActiveGroupCall:
-            errors.append(f"{phone}: No active live call found")
+            errors.append(f"{phone}: no active live call found")
         except MTProtoClientNotConnected:
             _drop_engine(phone)
             await _drop_client(phone)
-            errors.append(f"{phone}: MTProto disconnected — try Join Live again")
+            errors.append(f"{phone}: connection dropped — try Join Live again")
         except Exception as e:
             logging.exception(f"[{phone}] Live join failed")
+            _incident("join_fail", phone, f"{type(e).__name__}")
             errors.append(f"{phone}: {type(e).__name__}: {e}")
 
     if not joined:
         detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 10)) or "• Unknown reason"
-        await msg.edit_text(
-            f"❌ Failed to join live.\n\n🔎 <b>Reason:</b>\n{detail}",
-            parse_mode="HTML",
+        await safe_send(
+            msg.edit_text,
+            card("shield", "🛡️", "Live Join Failed", "nobody could enter the voice chat",
+                 f"🔎 <b>Reason</b>\n{detail}"),
         )
         return MAIN_MENU
 
     live_sessions[chat_id] = {"phones": joined, "calls": calls_map, "link": link}
-    bump_stat(update.effective_user.id, "live_joins", len(joined))
-    log_event(f"🔴 {update.effective_user.full_name} ({update.effective_user.id}) joined live x{len(joined)}")
+    bump_stat(uid, "live_joins", len(joined))
+    log_event(f"🎧 live join x{len(joined)}", uid)
     bar, pct = _progress_bar(len(joined), count)
     party = f" {ce('party', '🎉')}" if pct == 100 else ""
 
-    await msg.edit_text(
-        f"{ce('ok', '✅')} <b>You Live Join Req Success</b>\n\n"
-        f"<b>Your Target Members Live Jooin....</b>\n\n"
-        f"<b>Joined</b> : {len(joined)} / {count}\n\n"
-        f"{bar} {pct}%{party}",
-        parse_mode="HTML",
+    await safe_send(
+        msg.edit_text,
+        card("ok", "✅", "Live Join Req Success", "your target members joined",
+             "<b>Your Target Members Live Join....</b>\n\n"
+             + tree([("Joined", f"{len(joined)} / {count}"),
+                     ("Access", effective_mode(uid))])
+             + f"\n{bar} {pct}%{party}"),
         reply_markup=live_inline_kb(),
     )
 
     if count > len(joined) and errors:
         uniq = _fmt_errors(errors, 4)
-        await update.message.reply_text(
-            "⚠️ কিছু account join হতে পারেনি:\n" + "\n".join(f"• {x}" for x in uniq),
+        await safe_send(
+            update.message.reply_text,
+            "⚠️ <b>Some accounts could not join</b>\n" + "\n".join(f"• {html_escape(x)}" for x in uniq),
             reply_markup=main_kb(),
         )
     return MAIN_MENU
 
 
-# ─── JOIN CH/GRP FLOW (New button from screenshot) ────────────────────────────
+# ─── JOIN CH/GRP FLOW ─────────────────────────────────────────────────────────
 async def ch_join_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not load_accounts():
-        await update.message.reply_text(_no_accounts_msg(), reply_markup=main_kb())
+    uid = update.effective_user.id
+    ctx.user_data.pop("await", None)
+    if not accounts_for(uid):
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
 
-    await update.message.reply_text(
-        "🟢 <b>Send Channel / Group Link</b>\n\n"
-        "Channel বা Group এর link বা @username দিন\n\n"
-        "<b><i>Public</i></b> : @channelname or\n"
-        "<u>channelname</u>\n"
-        "<b><i>Private</i></b> : t.me/+xxxxxxxx\n\n"
-        "<b><i>Cancel</i></b> : /cancel",
-        parse_mode="HTML",
+    await safe_send(
+        update.message.reply_text,
+        card(
+            "join_ch", "🚀", "Join Channel / Group", "bulk join with your accounts",
+            "Send the channel or group link.\n\n"
+            + bullets([
+                "<b>Public</b> : @username or https://t.me/username",
+                "<b>Private</b> : https://t.me/+xxxxxxxx",
+            ])
+            + "\n\nSend /cancel to abort.",
+        ),
     )
     return WAIT_CH_LINK
 
@@ -2414,22 +2887,22 @@ async def ch_join_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def got_ch_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access(update):
         return ConversationHandler.END
+    uid = update.effective_user.id
     link = (update.message.text or "").strip()
     if is_menu_button(link):
         return await menu_handler(update, ctx)
 
     ctx.user_data["ch_link"] = link
-    total = _limited(len(load_accounts()))
+    total = _limited(len(accounts_for(uid)))
     if total == 0:
-        await update.message.reply_text("❌ No accounts saved.", reply_markup=main_kb())
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
 
-    await update.message.reply_text(
-        f"👥 <b>SELECT ACCOUNT COUNT</b>\n\n"
-        f"Total accounts : <b>{total}</b>\n\n"
-        f"কতটি account দিয়ে Channel/Group এ Join করাবেন? (1-{total})\n\n"
-        f"<b><i>Cancel</i></b> : /cancel",
-        parse_mode="HTML",
+    await safe_send(
+        update.message.reply_text,
+        card("join_ch", "🚀", "Select Account Count", "how many accounts?",
+             tree([("Available accounts", str(total))])
+             + f"\nHow many accounts should join? <b>(1-{total})</b>\n\nSend /cancel to abort."),
     )
     return WAIT_CH_COUNT
 
@@ -2437,32 +2910,24 @@ async def got_ch_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def got_ch_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access(update):
         return ConversationHandler.END
+    uid = update.effective_user.id
     text = (update.message.text or "").strip()
     if is_menu_button(text):
         return await menu_handler(update, ctx)
 
-    accs = load_accounts()
+    accs = accounts_for(uid)
     total = _limited(len(accs))
     try:
         n = int(text)
         if not 1 <= n <= total:
             raise ValueError
     except ValueError:
-        await update.message.reply_text(
-            f"⚠️ সঠিক সংখ্যা লিখুন (1-{total})\n\n<b><i>Cancel</i></b> : /cancel",
-            parse_mode="HTML",
-        )
+        await safe_send(update.message.reply_text, f"⚠️ Send a valid number (1-{total}).\n\nSend /cancel to abort.")
         return WAIT_CH_COUNT
 
     link = ctx.user_data["ch_link"]
     phones = list(accs.keys())[:n]
-    bar0, pct0 = _progress_bar(0, n)
-    msg = await update.message.reply_text(
-        f"⏳ <b>Joining Channel / Group...</b>\n\n"
-        f"<b>Joined</b> : 0 / {n}\n\n"
-        f"{bar0} {pct0}%",
-        parse_mode="HTML",
-    )
+    msg = await safe_send(update.message.reply_text, _join_progress("Joining Channel / Group", 0, n))
 
     joined = 0
     errors = []
@@ -2474,52 +2939,644 @@ async def got_ch_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             client = await get_client(phone, info["session"])
             entity = await _resolve_and_join(client, link)
             if entity is None:
-                errors.append(f"{phone}: Invalid link or no access")
+                errors.append(f"{phone}: invalid link or no access")
                 continue
             joined += 1
             if joined < n:
-                bar_i, pct_i = _progress_bar(joined, n)
                 try:
-                    await msg.edit_text(
-                        f"⏳ <b>Joining Channel / Group...</b>\n\n"
-                        f"<b>Joined</b> : {joined} / {n}\n\n"
-                        f"{bar_i} {pct_i}%",
-                        parse_mode="HTML",
-                    )
+                    await safe_send(msg.edit_text, _join_progress("Joining Channel / Group", joined, n))
                 except Exception:
                     pass
         except FloodWaitError as e:
             errors.append(f"{phone}: FloodWait {e.seconds}s")
+            _incident("flood", phone, f"FloodWait {e.seconds}s")
         except Exception as e:
             errors.append(f"{phone}: {type(e).__name__}: {e}")
 
     bar, pct = _progress_bar(joined, n)
-    party = " 🎉" if pct == 100 else ""
+    party = f" {ce('party', '🎉')}" if pct == 100 else ""
     if joined == 0:
         detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 5)) or "• Unknown error"
-        await msg.edit_text(
-            f"❌ Failed to join channel/group.\n\n🔎 <b>Reason:</b>\n{detail}",
-            parse_mode="HTML",
+        await safe_send(
+            msg.edit_text,
+            card("shield", "🛡️", "Join Failed", "no account could join", f"🔎 <b>Reason</b>\n{detail}"),
         )
         return MAIN_MENU
 
-    bump_stat(update.effective_user.id, "ch_joins", joined)
-    await msg.edit_text(
-        f"✅ <b>Channel / Group Join Success</b>\n\n"
-        f"<b>Joined</b> : {joined} / {n}\n\n"
-        f"{bar} {pct}%{party}",
-        parse_mode="HTML",
+    bump_stat(uid, "ch_joins", joined)
+    log_event(f"🚀 channel/group join x{joined}", uid)
+    await safe_send(
+        msg.edit_text,
+        card("ok", "✅", "Channel / Group Join Success", "done",
+             tree([("Joined", f"{joined} / {n}")]) + f"\n{bar} {pct}%{party}"),
     )
     if errors:
         uniq = _fmt_errors(errors, 4)
-        await update.message.reply_text(
-            "⚠️ কিছু account join হতে পারেনি:\n" + "\n".join(f"• {x}" for x in uniq),
+        await safe_send(
+            update.message.reply_text,
+            "⚠️ <b>Some accounts could not join</b>\n" + "\n".join(f"• {html_escape(x)}" for x in uniq),
             reply_markup=main_kb(),
         )
     return MAIN_MENU
 
 
-# ─── ADD ADMIN & ALL ADMIN (New buttons from screenshot) ──────────────────────
+# ─── LIVE CONTROLS (hand raise / leave) ───────────────────────────────────────
+def _no_live_card() -> str:
+    return card("shield", "🛡️", "No Active Live", "nothing to control",
+                "You have no active live session.\nTap <b>JOIN LIVE</b> to start one.")
+
+
+def _hand_card(success: int, fail: int) -> str:
+    total = success + fail
+    bar, pct = _progress_bar(success, total or 1)
+    return card("hand_raise", "✋", "Hand Raise Done", "all accounts processed",
+                tree([("Raised", f"{success} accounts"), ("Failed", f"{fail} accounts")])
+                + f"\n{bar} {pct}%")
+
+
+def _leave_card(left: int, total: int) -> str:
+    bar, pct = _progress_bar(left, total or 1)
+    party = f" {ce('party', '🎉')}" if pct == 100 else ""
+    return card("ok", "✅", "Your Live Leave Req Success", "session ended",
+                "<b>Your Target Members Live Leaving....</b>\n\n"
+                + tree([("Left", f"{left} / {total}")]) + f"\n{bar} {pct}%{party}")
+
+
+async def live_hand_raise_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not has_access_uid(q.from_user.id):
+        await q.answer("⛔ Access required!", show_alert=True)
+        return
+    await q.answer("✋ Raising hands...")
+    session, success, fail = await _do_hand_raise(q.message.chat_id, load_accounts())
+    if session is None:
+        await safe_send(q.message.reply_text, _no_live_card(), reply_markup=main_kb())
+        return
+    await safe_send(q.message.reply_text, _hand_card(success, fail), reply_markup=main_kb())
+
+
+async def _leave_and_reply(send_fn, chat_id: int, edit_markup=None):
+    total = len((live_sessions.get(chat_id) or {}).get("phones", []))
+    left = await _do_leave(chat_id, load_accounts())
+    if left == -1:
+        await safe_send(send_fn, _no_live_card(), reply_markup=main_kb())
+        return
+    await safe_send(send_fn, _leave_card(left, total), reply_markup=main_kb())
+
+
+async def live_leave_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not has_access_uid(q.from_user.id):
+        await q.answer("⛔ Access required!", show_alert=True)
+        return
+    await q.answer("🔌 Leaving live...")
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _leave_and_reply(q.message.reply_text, q.message.chat_id)
+
+
+async def leave_live_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _leave_and_reply(update.message.reply_text, update.effective_chat.id)
+    return MAIN_MENU
+
+
+async def cmd_raise(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not has_access(update):
+        return
+    session, success, fail = await _do_hand_raise(update.effective_chat.id, load_accounts())
+    if session is None:
+        await safe_send(update.message.reply_text, _no_live_card(), reply_markup=main_kb())
+        return
+    await safe_send(update.message.reply_text, _hand_card(success, fail), reply_markup=main_kb())
+
+
+async def cmd_leave(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not has_access(update):
+        return
+    await _leave_and_reply(update.message.reply_text, update.effective_chat.id)
+
+
+# ─── INCIDENT TRACKING & HEALTH CACHE (feeds the dashboard) ───────────────────
+INCIDENTS: list = []      # (timestamp, kind, phone, text) - last 24h only
+HEALTH_CACHE: dict = {}   # phone -> {"ok": bool, "ts": float, "err": str}
+
+
+def _incident(kind: str, phone: str, text: str = ""):
+    now = time.time()
+    INCIDENTS.append((now, kind, phone, text))
+    cutoff = now - 86400
+    while INCIDENTS and INCIDENTS[0][0] < cutoff:
+        INCIDENTS.pop(0)
+    if len(INCIDENTS) > 5000:
+        del INCIDENTS[:1000]
+
+
+# ─── SEND REACT ───────────────────────────────────────────────────────────────
+REACT_EMOJIS = ["👍", "❤️", "🔥", "🎉", "😁", "🤩", "👏", "💯", "😢", "👎", "😱", "🙏"]
+
+
+def _parse_post_link(text: str):
+    """Returns (peer, msg_id) or None. peer = username (str) or -100xxxxxxxxxx (int)."""
+    t = (text or "").strip()
+    m = re.search(r"t\.me/c/(\d+)/(?:\d+/)?(\d+)", t)
+    if m:
+        return int("-100" + m.group(1)), int(m.group(2))
+    m = re.search(r"t\.me/([A-Za-z0-9_]{4,})/(?:\d+/)?(\d+)", t)
+    if m and m.group(1).lower() not in ("c", "joinchat", "addstickers"):
+        return m.group(1), int(m.group(2))
+    return None
+
+
+async def _react_entity(client, peer):
+    if isinstance(peer, str):
+        return await client.get_entity(peer)
+    real = int(str(peer)[4:])
+    try:
+        return await client.get_entity(PeerChannel(real))
+    except Exception:
+        await client.get_dialogs(limit=150)          # fills the entity cache
+        return await client.get_entity(PeerChannel(real))
+
+
+async def _react_one(phone: str, info: dict, peer, msg_id: int, emoji: str):
+    client = await get_client(phone, info["session"])
+    entity = await _react_entity(client, peer)
+    req = SendReactionRequest(peer=entity, msg_id=msg_id, reaction=[ReactionEmoji(emoticon=emoji)])
+    try:
+        await client(req)
+    except Exception as e:
+        low = str(e).upper()
+        if "PARTICIPANT" in low or "CHANNEL_PRIVATE" in low:
+            await client(JoinChannelRequest(entity))
+            await client(req)
+        else:
+            raise
+
+
+async def react_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    ctx.user_data.pop("await", None)
+    ctx.user_data.pop("react", None)
+    if not accounts_for(uid):
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
+        return MAIN_MENU
+    ctx.user_data["await"] = {"t": "react_link"}
+    await safe_send(
+        update.message.reply_text,
+        card("send_react", "✨", "Send React", "react with all your accounts",
+             "Send the <b>post link</b> you want to react to.\n\n"
+             + bullets([
+                 "<b>Public</b> : https://t.me/channelname/123",
+                 "<b>Private</b> : https://t.me/c/1234567890/123 <i>(accounts must be members)</i>",
+             ])
+             + "\n\nSend /cancel to abort."),
+    )
+    return MAIN_MENU
+
+
+async def await_react_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
+    msg = update.effective_message
+    parsed = _parse_post_link(msg.text or "")
+    if not parsed:
+        ctx.user_data["await"] = aw
+        await safe_send(msg.reply_text, "⚠️ That does not look like a post link.\n"
+                                        "Example: <code>https://t.me/channelname/123</code>\n\nSend /cancel to abort.")
+        return
+    ctx.user_data["react"] = {"peer": parsed[0], "msg_id": parsed[1], "link": (msg.text or "").strip()}
+    rows, row = [], []
+    for i, e in enumerate(REACT_EMOJIS):
+        row.append(Btn(e, callback_data=f"rx:e:{i}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([ib("cancel", "Cancel", "rx:x", style="danger")])
+    await safe_send(
+        msg.reply_text,
+        card("send_react", "✨", "Pick a Reaction", "tap one emoji",
+             tree([("Post", f"<code>{html_escape(str(parsed[0]))}/{parsed[1]}</code>")])
+             + "\nChoose the reaction to send 👇"),
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def react_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
+        return
+    if q.data == "rx:x":
+        ctx.user_data.pop("react", None)
+        ctx.user_data.pop("await", None)
+        await q.answer("Cancelled")
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        return
+    data = ctx.user_data.get("react")
+    if not data:
+        await q.answer("Session expired — tap SEND REACT again.", show_alert=True)
+        return
+    try:
+        emoji = REACT_EMOJIS[int(q.data.split(":")[2])]
+    except (IndexError, ValueError):
+        await q.answer()
+        return
+    data["emoji"] = emoji
+    total = _limited(len(accounts_for(uid)))
+    ctx.user_data["await"] = {"t": "react_count"}
+    await q.answer(f"{emoji} selected")
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await safe_send(
+        q.message.reply_text,
+        card("send_react", "✨", "How Many Accounts?", f"reaction {emoji}",
+             tree([("Available accounts", str(total))])
+             + f"\nHow many accounts should react? <b>(1-{total})</b>\n\nSend /cancel to abort."),
+    )
+
+
+async def await_react_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
+    uid = update.effective_user.id
+    msg = update.effective_message
+    data = ctx.user_data.get("react")
+    accs = accounts_for(uid)
+    total = _limited(len(accs))
+    if not data or not data.get("emoji"):
+        await msg.reply_text("Session expired — tap SEND REACT again.", reply_markup=main_kb())
+        return
+    try:
+        n = int((msg.text or "").strip())
+        if not 1 <= n <= total:
+            raise ValueError
+    except ValueError:
+        ctx.user_data["await"] = aw
+        await safe_send(msg.reply_text, f"⚠️ Send a valid number (1-{total}).\n\nSend /cancel to abort.")
+        return
+
+    phones = list(accs.keys())[:n]
+    emoji = data["emoji"]
+    status = await safe_send(msg.reply_text, _join_progress("Sending Reactions", 0, n))
+    ok = 0
+    errors = []
+    for i, phone in enumerate(phones, 1):
+        try:
+            await _react_one(phone, accs[phone], data["peer"], data["msg_id"], emoji)
+            ok += 1
+        except FloodWaitError as e:
+            errors.append(f"{phone}: FloodWait {e.seconds}s")
+            _incident("flood", phone, f"FloodWait {e.seconds}s")
+        except Exception as e:
+            errors.append(f"{phone}: {type(e).__name__}")
+        if i < n and i % 3 == 0:
+            try:
+                await safe_send(status.edit_text, _join_progress("Sending Reactions", ok, n))
+            except Exception:
+                pass
+        await asyncio.sleep(0.4)
+
+    ctx.user_data.pop("react", None)
+    bar, pct = _progress_bar(ok, n)
+    bump_stat(uid, "reacts", ok)
+    log_event(f"✨ reacted {emoji} x{ok}", uid)
+    party = f" {ce('party', '🎉')}" if pct == 100 else ""
+    await safe_send(
+        status.edit_text,
+        card("ok" if ok else "shield", "✅" if ok else "🛡️", "React Done" if ok else "React Failed",
+             f"reaction {emoji}",
+             tree([("Sent", f"{ok} / {n}"), ("Failed", str(n - ok))]) + f"\n{bar} {pct}%{party}"),
+    )
+    if errors:
+        uniq = _fmt_errors(errors, 4)
+        await safe_send(
+            msg.reply_text,
+            "⚠️ <b>Some accounts failed</b>\n" + "\n".join(f"• {html_escape(x)}" for x in uniq),
+            reply_markup=main_kb(),
+        )
+
+
+# ─── DASHBOARD (Command Center) ───────────────────────────────────────────────
+def _bar(frac: float, width: int = 10, fill: str = "▓", empty: str = "░") -> str:
+    frac = max(0.0, min(1.0, frac))
+    n = int(round(frac * width))
+    return fill * n + empty * (width - n)
+
+
+def _spark(counts: list) -> str:
+    chars = "▁▂▃▄▅▆▇█"
+    mx = max(counts) if counts else 0
+    if mx == 0:
+        return "▁" * len(counts)
+    return "".join(chars[min(7, int(c / mx * 7))] if c else "▁" for c in counts)
+
+
+def dash_scope(uid: int) -> dict:
+    """Accounts shown on the dashboard for this user."""
+    return accounts_for(uid)
+
+
+def _masked_view(uid: int) -> bool:
+    """Normal users on the shared pool never see names / numbers."""
+    return effective_mode(uid) == "shared" and not is_admin_user(uid)
+
+
+def _acc_label(uid: int, idx: int, phone: str, info: dict) -> str:
+    if _masked_view(uid):
+        return f"Account #{idx}"
+    return f"{html_escape(info.get('name', phone))} · <code>{html_escape(_mask_phones(phone))}</code>"
+
+
+def _in_call_phones(uid: int, scope: dict) -> list:
+    out = []
+    for p in scope:
+        st = live_state.get(p)
+        if not st:
+            continue
+        if is_admin_user(uid) or st.get("owner_chat") == uid or not _masked_view(uid):
+            out.append(p)
+    return out
+
+
+def _incidents_for(scope: dict, since: float = 86400) -> list:
+    cutoff = time.time() - since
+    keys = set(scope)
+    return [i for i in INCIDENTS if i[0] >= cutoff and i[2] in keys]
+
+
+def dash_text(uid: int) -> str:
+    scope = dash_scope(uid)
+    total = len(scope)
+    in_call = _in_call_phones(uid, scope)
+    connected = sum(1 for p in scope if p in active_clients)
+    known = [HEALTH_CACHE[p] for p in scope if p in HEALTH_CACHE]
+    health_pct = int(100 * sum(1 for h in known if h["ok"]) / len(known)) if known else (100 if total else 0)
+    inc = _incidents_for(scope)
+    now = time.time()
+    buckets = [0] * 12
+    for ts, *_ in inc:
+        b = min(11, int((now - ts) // 7200))
+        buckets[11 - b] += 1
+    targets = len([1 for cid, s in live_sessions.items()
+                   if is_admin_user(uid) or cid == uid])
+    rows = [
+        ("System", "Online"),
+        ("Uptime", _ago_uptime()),
+        ("Targets", f"{targets} · in call {len(in_call)}"),
+    ]
+    if is_admin_user(uid):
+        c = _count_users()
+        rows.append(("Users", f"{c['approved']} approved · {c['pending']} pending"))
+    mode = effective_mode(uid)
+    rows.append(("Access", mode))
+    pre = (
+        f"Fleet   {_bar(connected / total if total else 0)}  {connected}/{total}\n"
+        f"Health  {_bar(health_pct / 100, fill='█')}  {health_pct}\n"
+        f"Voice   {_bar(len(in_call) / total if total else 0, fill='●', empty='·')}  "
+        f"{'idle' if not in_call else str(len(in_call)) + ' in call'}"
+    )
+    return (
+        card("dashboard", "🛰️", "BA VC JOINER", "Command Center", tree(rows))
+        + f"\n<pre>{pre}</pre>\n"
+        f"24h  {_spark(buckets)}\n\n"
+        f"▲ <b>{len(inc)}</b> incident(s) in 24h · auto-handled\n"
+        f"<i>Updated {datetime.now(BD_TZ).strftime('%H:%M:%S')}</i>"
+    )
+
+
+def dash_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [ib("fleet", "FLEET", "dash:fleet", style="danger"),
+         ib("voice_ops", "VOICE OPS", "dash:voice", style="success")],
+        [ib("health", "HEALTH", "dash:health", style="danger"),
+         ib("activity", "ACTIVITY", "dash:activity", style="danger")],
+        [ib("alerts", "ALERTS", "dash:alerts", style="success")],
+        [ib("live_monitor", "LIVE MONITOR", "dash:monitor", style="danger"),
+         ib("refresh", "REFRESH", "dash:home", style="danger")],
+    ])
+
+
+def _dash_back(extra=None) -> InlineKeyboardMarkup:
+    rows = [list(extra)] if extra else []
+    rows.append([ib("back", "Back", "dash:home", style="primary"),
+                 ib("refresh", "Refresh", "dash:home", style="danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def dash_open(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    await safe_send(update.message.reply_text, dash_text(uid), reply_markup=dash_kb())
+    return MAIN_MENU
+
+
+async def _dash_edit(q, text: str, kb):
+    try:
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+def _fleet_text(uid: int) -> str:
+    scope = dash_scope(uid)
+    if not scope:
+        return card("fleet", "📡", "Fleet", "no accounts", _no_accounts_msg().split(SEP, 1)[-1].strip())
+    lines = []
+    for i, (ph, info) in enumerate(scope.items(), 1):
+        if ph in live_state:
+            icon, st = "🟢", "in call"
+        elif ph in HEALTH_CACHE and not HEALTH_CACHE[ph]["ok"]:
+            icon, st = "🔴", "dead session"
+        elif ph in active_clients:
+            icon, st = "🔵", "connected"
+        else:
+            icon, st = "⚪", "idle"
+        lines.append(f"{icon} <b>{i}.</b> {_acc_label(uid, i, ph, info)} — <i>{st}</i>")
+    body = tree([("Accounts", str(len(scope))),
+                 ("Connected", str(sum(1 for p in scope if p in active_clients))),
+                 ("In call", str(len(_in_call_phones(uid, scope))))]) + "\n" + "\n".join(lines[:30])
+    if len(lines) > 30:
+        body += f"\n… and {len(lines) - 30} more"
+    body += "\n\n🟢 in call · 🔵 connected · ⚪ idle · 🔴 dead"
+    return card("fleet", "📡", "Fleet", "your accounts", body)
+
+
+def _voice_text(uid: int) -> str:
+    sess = live_sessions.get(uid)
+    if not sess:
+        extra = ""
+        if is_admin_user(uid) and live_sessions:
+            extra = f"\n\nOther live sessions running: <b>{len(live_sessions)}</b>"
+        return card("voice_ops", "🎙️", "Voice Ops", "no active live",
+                    "You have no active live session.\nTap <b>JOIN LIVE</b> to start one." + extra)
+    link = html_escape(str(sess.get("link", ""))[:60])
+    return card("voice_ops", "🎙️", "Voice Ops", "your live session",
+                tree([("Accounts in call", str(len(sess["phones"]))),
+                      ("Target", f"<code>{link}</code>")]))
+
+
+def _voice_kb(uid: int) -> InlineKeyboardMarkup:
+    rows = []
+    if live_sessions.get(uid):
+        rows.append([ib("hand_raise", "Hand Raise All", "dash:hand", style="success"),
+                     ib("leave_live", "Leave Live", "dash:leave", style="danger")])
+    if is_admin_user(uid) and live_sessions:
+        rows.append([ib("leave_live", "Leave All Sessions", "dash:leaveall", style="danger")])
+    rows.append([ib("back", "Back", "dash:home", style="primary"),
+                 ib("refresh", "Refresh", "dash:voice", style="danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _monitor_text(uid: int) -> str:
+    scope = dash_scope(uid)
+    rows = []
+    for i, p in enumerate(_in_call_phones(uid, scope), 1):
+        st = live_state[p]
+        up = int(time.time() - st.get("since", time.time()))
+        h, rem = divmod(up, 3600)
+        m, s = divmod(rem, 60)
+        upt = f"{h}h {m}m" if h else f"{m}m {s}s"
+        label = _acc_label(uid, i, p, scope[p])
+        rows.append(f"🟢 <b>{i}.</b> {label}\n      ⏱ {upt} · 🔁 {st.get('rejoins', 0)} rejoin(s)")
+    if not rows:
+        return card("live_monitor", "📺", "Live Monitor", "nothing running",
+                    "No account is in a call right now.")
+    return card("live_monitor", "📺", "Live Monitor", "real-time view",
+                tree([("In call", str(len(rows)))]) + "\n" + "\n".join(rows[:25])
+                + f"\n\n<i>Updated {datetime.now(BD_TZ).strftime('%H:%M:%S')}</i>")
+
+
+def _activity_text(uid: int) -> str:
+    items = [a for a in ACTIVITY if is_admin_user(uid) or a.get("u") == uid][-12:][::-1]
+    if not items:
+        return card("activity", "📜", "Activity", "recent events", "<i>No activity yet.</i>")
+    body = "\n".join(f"<code>{fmt_ts(a['t'])}</code>\n{html_escape(a['e'])}\n" for a in items)
+    return card("activity", "📜", "Activity", "recent events", body)
+
+
+def _alerts_text(uid: int) -> str:
+    scope = dash_scope(uid)
+    alerts = []
+    dead = [p for p in scope if p in HEALTH_CACHE and not HEALTH_CACHE[p]["ok"]]
+    for i, p in enumerate(dead, 1):
+        alerts.append(f"🔴 Dead session · {_acc_label(uid, i, p, scope[p])}")
+    hour = _incidents_for(scope, 3600)
+    counts = {}
+    for _, kind, _, _ in hour:
+        counts[kind] = counts.get(kind, 0) + 1
+    names = {"rejoin_fail": "Rejoin failures", "flood": "Flood waits", "join_fail": "Join failures",
+             "call_end": "Calls ended"}
+    for kind, n in counts.items():
+        if kind in names:
+            alerts.append(f"⚠️ {names[kind]} (last hour) : <b>{n}</b>")
+    if not alerts:
+        return card("alerts", "🔔", "Alerts", "all clear", "✅ <b>No active alerts.</b> Everything looks healthy.")
+    return card("alerts", "🔔", "Alerts", f"{len(alerts)} active", "\n".join(alerts))
+
+
+async def _health_run(uid: int, q) -> str:
+    scope = dash_scope(uid)
+    if not scope:
+        return card("health", "💚", "Health", "no accounts", "Nothing to check yet.")
+    sem = asyncio.Semaphore(4)
+
+    async def check(phone, info):
+        async with sem:
+            try:
+                c = await asyncio.wait_for(get_client(phone, info["session"]), timeout=25)
+                await asyncio.wait_for(c.get_me(), timeout=15)
+                HEALTH_CACHE[phone] = {"ok": True, "ts": time.time(), "err": ""}
+            except Exception as e:
+                HEALTH_CACHE[phone] = {"ok": False, "ts": time.time(), "err": type(e).__name__}
+                _incident("dead_session", phone, type(e).__name__)
+
+    items = list(scope.items())[:30]
+    await asyncio.gather(*(check(p, i) for p, i in items))
+    ok = sum(1 for p, _ in items if HEALTH_CACHE[p]["ok"])
+    lines = []
+    for i, (p, info) in enumerate(items, 1):
+        h = HEALTH_CACHE[p]
+        lines.append(f"{'✅' if h['ok'] else '🔴'} <b>{i}.</b> {_acc_label(uid, i, p, info)}"
+                     + ("" if h["ok"] else f" — <i>{html_escape(h['err'])}</i>"))
+    pct = int(100 * ok / len(items))
+    return card("health", "💚", "Health", "session check",
+                tree([("Checked", str(len(items))), ("Healthy", str(ok)), ("Dead", str(len(items) - ok))])
+                + f"\n{_bar(pct / 100, fill='█')} {pct}%\n\n" + "\n".join(lines))
+
+
+async def dash_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not has_access_uid(uid):
+        await q.answer("⛔ Access required", show_alert=True)
+        return
+    action = q.data.split(":", 1)[1]
+    toast = ""
+    try:
+        if action == "home":
+            await _dash_edit(q, dash_text(uid), dash_kb())
+        elif action == "fleet":
+            await _dash_edit(q, _fleet_text(uid), _dash_back())
+        elif action == "voice":
+            await _dash_edit(q, _voice_text(uid), _voice_kb(uid))
+        elif action == "monitor":
+            await _dash_edit(q, _monitor_text(uid), _dash_back([ib("refresh", "Refresh", "dash:monitor", style="danger")]))
+        elif action == "activity":
+            await _dash_edit(q, _activity_text(uid), _dash_back())
+        elif action == "alerts":
+            dead = [p for p in dash_scope(uid) if p in HEALTH_CACHE and not HEALTH_CACHE[p]["ok"]]
+            extra = [ib("remove", "Remove Dead", "dash:rmdead", style="danger")] if dead else None
+            await _dash_edit(q, _alerts_text(uid), _dash_back(extra))
+        elif action == "health":
+            await q.answer("🩺 Checking sessions...")
+            await _dash_edit(q, card("health", "💚", "Health", "checking", "⏳ Checking every account..."), None)
+            text = await _health_run(uid, q)
+            await _dash_edit(q, text, _dash_back([ib("refresh", "Re-check", "dash:health", style="success")]))
+            return
+        elif action == "hand":
+            session, success, fail = await _do_hand_raise(uid, load_accounts())
+            toast = f"✋ Raised {success}, failed {fail}" if session else "No active live"
+            await _dash_edit(q, _voice_text(uid), _voice_kb(uid))
+        elif action == "leave":
+            total = len((live_sessions.get(uid) or {}).get("phones", []))
+            left = await _do_leave(uid, load_accounts())
+            toast = f"🔌 Left {left}/{total}" if left != -1 else "No active live"
+            await _dash_edit(q, _voice_text(uid), _voice_kb(uid))
+        elif action == "leaveall" and is_admin_user(uid):
+            accs = load_accounts()
+            n = 0
+            for cid in list(live_sessions):
+                n += max(await _do_leave(cid, accs), 0)
+            toast = f"🔌 Left {n} accounts"
+            await _dash_edit(q, _voice_text(uid), _voice_kb(uid))
+        elif action == "rmdead":
+            mine = manageable_accounts(uid)
+            accs = load_accounts()
+            gone = [p for p in list(mine) if p in HEALTH_CACHE and not HEALTH_CACHE[p]["ok"]]
+            for p in gone:
+                await _purge_account_runtime(p)
+                accs.pop(p, None)
+                HEALTH_CACHE.pop(p, None)
+            if gone:
+                save_accounts(accs)
+            toast = f"🗑️ Removed {len(gone)} dead account(s)"
+            await _dash_edit(q, _alerts_text(uid), _dash_back())
+    except Exception as e:
+        logging.exception(f"[DASH] {q.data}")
+        toast = "⚠️ Error, try again"
+    try:
+        await q.answer(toast)
+    except Exception:
+        pass
+
+
+# ─── ADD ADMIN & ALL ADMIN ──────────────────────
 async def add_admin_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         await update.message.reply_text("⛔ This feature is for the Owner only.", reply_markup=main_kb())
@@ -2527,7 +3584,7 @@ async def add_admin_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "➕ <b>ADD NEW ADMIN</b>\n\n"
-        "যাকে Admin করতে চান তার Telegram User ID দিন 👇\n\n"
+        "Send the Telegram user ID of the new admin 👇\n\n"
         "<b><i>Example</i></b> : <code>123456789</code>\n"
         "<b><i>Cancel</i></b> : /cancel",
         parse_mode="HTML",
@@ -2588,10 +3645,10 @@ async def show_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kb = None
     if is_owner(update) and admins:
         buttons = [
-            [ib("remove", f"Remove {a}", f"rm_admin:{a}", style="danger")]
+            [Btn(f"🗑️ Remove {a}", callback_data=f"rm_admin:{a}", style="danger")]
             for a in sorted(admins)
         ]
-        buttons.append([ib("remove", "Remove All Admins", "rm_all_admins", style="danger")])
+        buttons.append([Btn("🗑️ Remove All Admins", callback_data="rm_all_admins", style="danger")])
         kb = InlineKeyboardMarkup(buttons)
 
     await update.message.reply_text(
@@ -2605,6 +3662,20 @@ async def show_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ─── TELETHON / PYTGCALLS ENGINE ──────────────────────────────────────────────
+async def _entity_by_id(client: TelegramClient, raw_id: int):
+    """Resolve a numeric chat id (-100xxxxxxxxxx for channels / supergroups)."""
+    sid = str(raw_id)
+    real = int(sid[4:]) if sid.startswith("-100") else abs(raw_id)
+    try:
+        return await client.get_entity(PeerChannel(real))
+    except Exception:
+        await client.get_dialogs(limit=200)          # fills the entity cache
+        try:
+            return await client.get_entity(PeerChannel(real))
+        except Exception:
+            return await client.get_entity(PeerChat(real))
+
+
 async def _resolve_and_join(client: TelegramClient, link: str):
     try:
         clean_link = link.strip()
@@ -2631,6 +3702,19 @@ async def _resolve_and_join(client: TelegramClient, link: str):
                     check = await client(CheckChatInviteRequest(invite_hash))
                     return getattr(check, "chat", None)
         else:
+            m_c = re.search(r"t\.me/c/(\d+)", clean_link)
+            raw_id = None
+            if m_c:
+                raw_id = int("-100" + m_c.group(1))
+            elif re.fullmatch(r"-?\d{6,}", clean_link):
+                raw_id = int(clean_link)
+            if raw_id is not None:
+                entity = await _entity_by_id(client, raw_id)
+                try:
+                    await client(JoinChannelRequest(entity))
+                except Exception:
+                    pass
+                return entity
             username = (
                 clean_link.replace("https://", "")
                 .replace("http://", "")
@@ -2661,7 +3745,8 @@ def _make_remute_handler(client: TelegramClient, call, me_id: int, phone: str = 
             if uid != me_id:
                 continue
             if getattr(p, "left", False):
-                logging.warning(f"[KICKED] {phone} live থেকে বের হয়েছে → watchdog ফিরে ঢুকাবে")
+                logging.warning(f"[KICKED] {phone} left the live -> watchdog will rejoin")
+                _incident("kicked", phone, "removed from the call")
                 continue
             if not p.muted:
                 now = time.monotonic()
@@ -2673,6 +3758,7 @@ def _make_remute_handler(client: TelegramClient, call, me_id: int, phone: str = 
                         call=call, participant=InputPeerSelf(), muted=True,
                     ))
                     logging.info(f"[AUTO-MUTE] Re-muted user {me_id}")
+                    _incident("remute", phone or str(me_id), "auto-muted")
                 except Exception as ex:
                     logging.warning(f"[AUTO-MUTE] Failed for {me_id}: {ex}")
     return handler
@@ -2722,7 +3808,7 @@ def _register_stream_loop(engine: PyTgCalls, phone: str):
                 _silence_stream(),
                 config=GroupCallConfig(auto_start=False),
             )
-            logging.info(f"[{phone}] 🔄 silent stream আবার চালু")
+            logging.info(f"[{phone}] silent stream restarted")
         except Exception as e:
             logging.warning(f"[{phone}] stream replay: {e}")
 
@@ -2767,7 +3853,7 @@ async def _engine_join(
             config=GroupCallConfig(join_as=join_as, auto_start=False),
         )
     except Exception as e:
-        logging.warning(f"[{phone}] silent stream failed ({e}) → media ছাড়া join")
+        logging.warning(f"[{phone}] silent stream failed ({e}) -> joining without media")
         await engine.play(
             chat_id,
             None,
@@ -2783,7 +3869,7 @@ async def _engine_join(
         ))
     except Exception as e:
         logging.warning(f"[{phone}] mtproto mute: {e}")
-    logging.info(f"[{phone}] ✅ ঢুকেছে REAL UDP call-এ (muted)")
+    logging.info(f"[{phone}] joined the REAL UDP call (muted)")
 
 
 async def _conn_state(engine: PyTgCalls, chat_id: int):
@@ -2807,9 +3893,9 @@ async def _watchdog_loop(phone: str, state: dict):
             if in_call:
                 checks += 1
                 if checks % 15 == 0:
-                    logging.info(f"[WATCHDOG] {phone} ✅ live-এ আছে ({checks} checks)")
+                    logging.info(f"[WATCHDOG] {phone} still in live ({checks} checks)")
                 continue
-            logging.warning(f"[WATCHDOG] {phone} 🔄 connection গেছে → আবার join হচ্ছে")
+            logging.warning(f"[WATCHDOG] {phone} connection lost -> rejoining")
             await _engine_join(
                 phone,
                 state["engine"],
@@ -2819,15 +3905,19 @@ async def _watchdog_loop(phone: str, state: dict):
                 state["client"],
             )
             fails = 0
+            state["rejoins"] = state.get("rejoins", 0) + 1
+            _incident("rejoin", phone, "reconnected")
         except asyncio.CancelledError:
-            logging.info(f"[WATCHDOG] {phone} ⛔ stopped")
+            logging.info(f"[WATCHDOG] {phone} stopped")
             raise
         except NoActiveGroupCall:
-            logging.warning(f"[WATCHDOG] {phone} ⛔ live শেষ → watchdog বন্ধ")
+            logging.warning(f"[WATCHDOG] {phone} live ended -> watchdog stopped")
+            _incident("call_end", phone, "live ended")
             break
         except Exception:
             fails += 1
-            logging.exception(f"[WATCHDOG] {phone} ⚠️ rejoin failed ({fails}x)")
+            _incident("rejoin_fail", phone, f"rejoin failed ({fails}x)")
+            logging.exception(f"[WATCHDOG] {phone} rejoin failed ({fails}x)")
             try:
                 await asyncio.sleep(min(KEEPALIVE_INTERVAL * (2 ** fails), 60))
             except asyncio.CancelledError:
@@ -2912,198 +4002,7 @@ async def _do_leave(chat_id: int, accs: dict) -> int:
     return left
 
 
-# ─── INLINE LIVE CONTROLS & COMMANDS ──────────────────────────────────────────
-async def live_hand_raise_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not has_access_uid(q.from_user.id):
-        await q.answer("⛔ Access required!", show_alert=True)
-        return
-    await q.answer("✋ Raising hands...")
-    chat_id = q.message.chat_id
-    accs = load_accounts()
-    session, success, fail = await _do_hand_raise(chat_id, accs)
-    if session is None:
-        await q.message.reply_text("⚠️ No active live session found.", reply_markup=main_kb())
-        return
-    await q.message.reply_text(
-        f"✋ <b>HAND RAISE DONE</b>\n\n"
-        f"✅ <b>Raised</b> : {success} accounts\n"
-        f"❌ <b>Failed</b> : {fail} accounts",
-        parse_mode="HTML",
-        reply_markup=main_kb(),
-    )
-
-
-async def live_leave_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not has_access_uid(q.from_user.id):
-        await q.answer("⛔ Access required!", show_alert=True)
-        return
-    await q.answer("🔴 Leaving live...")
-    chat_id = q.message.chat_id
-    accs = load_accounts()
-    left = await _do_leave(chat_id, accs)
-    if left == -1:
-        await q.edit_message_reply_markup(reply_markup=None)
-        await q.message.reply_text("⚠️ No active live session found.", reply_markup=main_kb())
-        return
-    await q.edit_message_reply_markup(reply_markup=None)
-    await q.message.reply_text(
-        f"👋 <b>SESSION ENDED</b>\n\n"
-        f"✅ Left Successfully\n"
-        f"📊 <b>Accounts Left</b> : {left}",
-        parse_mode="HTML",
-        reply_markup=main_kb(),
-    )
-
-
-async def cmd_raise(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not has_access(update):
-        return
-    chat_id = update.effective_chat.id
-    session, success, fail = await _do_hand_raise(chat_id, load_accounts())
-    if session is None:
-        await update.message.reply_text("⚠️ No active live session found.", reply_markup=main_kb())
-        return
-    await update.message.reply_text(
-        f"✋ <b>HAND RAISE DONE</b>\n\n"
-        f"✅ <b>Raised</b> : {success}\n"
-        f"❌ <b>Failed</b> : {fail}",
-        parse_mode="HTML",
-        reply_markup=main_kb(),
-    )
-
-
-async def cmd_leave(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not has_access(update):
-        return
-    chat_id = update.effective_chat.id
-    left = await _do_leave(chat_id, load_accounts())
-    if left == -1:
-        await update.message.reply_text("⚠️ No active live session found.", reply_markup=main_kb())
-        return
-    await update.message.reply_text(
-        f"👋 <b>SESSION ENDED</b>\n\n"
-        f"✅ Left Successfully\n"
-        f"📊 <b>Accounts Left</b> : {left}",
-        parse_mode="HTML",
-        reply_markup=main_kb(),
-    )
-
-
 # ─── REMOVE ACCOUNT / ADMIN CALLBACKS ─────────────────────────────────────────
-async def remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not is_admin_user(q.from_user.id):
-        await q.answer("⛔ Only owner/admin!", show_alert=True)
-        return
-    await q.answer()
-    phone = q.data.split(":", 1)[1]
-    accs = load_accounts()
-    info = accs.get(phone)
-    if not info:
-        await q.edit_message_text("⚠️ Account not found.")
-        return
-    name = info.get("name", phone)
-    await q.edit_message_text(
-        f"⚠️ <b>CONFIRM REMOVE</b>\n\n"
-        f"👤 {html_escape(name)}\n"
-        f"📱 <code>{html_escape(phone)}</code>\n\n"
-        f"Remove this account?",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([
-            [
-                ib("confirm", "Yes, Remove", f"confirm_remove:{phone}", style="success"),
-                ib("cancel", "Cancel", "cancel_remove", style="danger"),
-            ]
-        ]),
-    )
-
-
-async def remove_all_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not is_admin_user(q.from_user.id):
-        await q.answer("⛔ Only owner/admin!", show_alert=True)
-        return
-    await q.answer()
-    n = len(load_accounts())
-    await q.edit_message_text(
-        f"⚠️ <b>CONFIRM REMOVE ALL</b>\n\n"
-        f"This will remove all <b>{n}</b> accounts permanently.",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([
-            [
-                ib("confirm", "Yes, Remove All", "confirm_remove_all", style="success"),
-                ib("cancel", "Cancel", "cancel_remove", style="danger"),
-            ]
-        ]),
-    )
-
-
-async def confirm_remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not is_admin_user(q.from_user.id):
-        await q.answer("⛔ Only owner/admin!", show_alert=True)
-        return
-    await q.answer()
-    phone = q.data.split(":", 1)[1]
-    accs = load_accounts()
-    info = accs.pop(phone, None)
-    if info is None:
-        await q.edit_message_text("⚠️ Account not found.")
-        return
-    name = info.get("name", phone)
-    client = active_clients.pop(phone, None)
-    if client:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-    _stop_watchdog(phone)
-    _drop_engine(phone)
-    live_state.pop(phone, None)
-    live_handlers.pop(phone, None)
-    save_accounts(accs)
-    await q.edit_message_text(
-        f"✅ <b>ACCOUNT REMOVED</b>\n\n"
-        f"👤 {html_escape(name)} has been removed.\n"
-        f"📊 <b>Remaining</b> : {len(accs)} accounts",
-        parse_mode="HTML",
-    )
-
-
-async def confirm_remove_all_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not is_admin_user(q.from_user.id):
-        await q.answer("⛔ Only owner/admin!", show_alert=True)
-        return
-    await q.answer()
-    accs = load_accounts()
-    for phone in list(accs.keys()):
-        _stop_watchdog(phone)
-        _drop_engine(phone)
-        live_state.pop(phone, None)
-        live_handlers.pop(phone, None)
-        client = active_clients.pop(phone, None)
-        if client:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-    save_accounts({})
-    await q.edit_message_text(
-        "✅ <b>ALL ACCOUNTS REMOVED</b>\n\n"
-        "All accounts have been removed successfully.",
-        parse_mode="HTML",
-    )
-
-
-async def cancel_remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    await q.edit_message_text("❌ Cancelled.")
-
-
 async def rm_admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if q.from_user.id not in OWNER_IDS:
@@ -3194,6 +4093,8 @@ async def cmd_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("await", None)
     ctx.user_data.pop("bc", None)
+    ctx.user_data.pop("react", None)
+    await _qr_cancel(update.effective_user.id)
     await _cleanup_pending_login(ctx)
     await update.message.reply_text("❌ Cancelled.", reply_markup=main_kb())
     return MAIN_MENU
@@ -3211,9 +4112,9 @@ async def cmd_emojiid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ids.append(cid)
     if not ids:
         await update.message.reply_text(
-            "ℹ️ <b>Custom Emoji ID বের করার নিয়ম:</b>\n\n"
-            "<code>/emojiid</code> লিখে স্পেস দিয়ে যেকোনো Premium/Custom Emoji পাঠান,\n"
-            "অথবা কোনো Custom Emoji মেসেজে রিপ্লাই করে <code>/emojiid</code> লিখুন।",
+            "ℹ️ <b>How to get a Custom Emoji ID:</b>\n\n"
+            "Send <code>/emojiid</code>, a space, then any Premium / custom emoji,\n"
+            "or reply to a message that contains one with <code>/emojiid</code>.",
             parse_mode="HTML",
         )
         return
@@ -3338,7 +4239,7 @@ def panel_text() -> str:
         f"🗝️ <b>Keys</b> : {ks.count('active')} active / {len(ks)} total\n"
         f"📱 <b>Accounts</b> : {len(load_accounts())}   🟢 <b>Live now</b> : {len(live_state)}"
         "</blockquote>\n"
-        f"🔑 Key <b>{_on(s['key_required'])}</b> • ✅ Approval <b>{_on(s['approval_required'])}</b> "
+        f"✅ Approval <b>{_on(s['approval_required'])}</b> "
         f"• 🛠️ Maintenance <b>{_on(s['maintenance'])}</b>"
     )
 
@@ -3400,7 +4301,7 @@ async def _ap_keys(q, ctx, a):
     chunk, page, pages = _paginate(items, page)
     if not items:
         await _ap_edit(
-            q, "🗝️ <b>ALL KEYS</b>\n\nএখনো কোনো key বানানো হয়নি।",
+            q, "🗝️ <b>ALL KEYS</b>\n\nNo keys have been created yet.",
             InlineKeyboardMarkup([[ib("gen_key", "Generate Key", "ap:kg", style="success")], _back_row()]),
         )
         return
@@ -3415,7 +4316,7 @@ async def _ap_keys(q, ctx, a):
     await _ap_edit(
         q,
         f"🗝️ <b>ALL KEYS</b>\n\nTotal : <b>{len(items)}</b>  •  Active : <b>{active}</b>\n"
-        "🟢 active  ⚪ used up  ⛔ disabled\n\nKey-তে চাপ দিয়ে বিস্তারিত দেখুন 👇",
+        "🟢 active  ⚪ used up  ⛔ disabled\n\nTap a key for details 👇",
         InlineKeyboardMarkup(rows),
     )
 
@@ -3433,9 +4334,8 @@ def key_card(code: str) -> str:
         "🔑 <b>KEY DETAILS</b>\n\n"
         f"<code>{html_escape(code)}</code>\n\n"
         f"{KEY_STATE_ICON[st]} <b>Status</b> : {st}\n"
-        f"⏳ <b>Validity</b> : {fmt_days(k.get('days'))}\n"
+        f"🔓 <b>Shared access</b> : {fmt_days(k.get('days'))}\n"
         f"👥 <b>Uses</b> : {k.get('uses', 0)} / {mu if mu else '∞'}\n"
-        f"⚡ <b>Skip approval</b> : {'Yes' if k.get('skip_approval') else 'No'}\n"
         f"📊 <b>Account limit</b> : {'Default' if lim is None else (lim or 'Unlimited')}\n"
         f"📝 <b>Note</b> : {html_escape(k.get('note') or '—')}\n"
         f"🕒 <b>Created</b> : {fmt_ts(k.get('created_at'))}\n"
@@ -3457,7 +4357,7 @@ def key_kb(code: str) -> InlineKeyboardMarkup:
 async def _ap_key(q, ctx, a):
     code = a[0]
     if code not in KEYS:
-        await _ap_edit(q, "⚠️ Key পাওয়া যায়নি।", InlineKeyboardMarkup([_back_row("ap:keys:0")]))
+        await _ap_edit(q, "⚠️ Key not found.", InlineKeyboardMarkup([_back_row("ap:keys:0")]))
         return
     await _ap_edit(q, key_card(code), key_kb(code))
 
@@ -3477,7 +4377,7 @@ async def _ap_key_del(q, ctx, a):
     if code not in KEYS:
         return "⚠️ Key not found"
     await _ap_edit(
-        q, f"⚠️ <b>CONFIRM DELETE</b>\n\n<code>{html_escape(code)}</code>\n\nএই key মুছে ফেলবেন?",
+        q, f"⚠️ <b>CONFIRM DELETE</b>\n\n<code>{html_escape(code)}</code>\n\nDelete this key?",
         InlineKeyboardMarkup([[
             ib("confirm", "Yes, Delete", f"ap:kdy:{code}", style="danger"),
             ib("cancel", "Cancel", f"ap:k:{code}", style="success"),
@@ -3504,13 +4404,12 @@ def kg_text(kg: dict) -> str:
     lim = kg["limit"]
     return (
         f"{ce('key', '🔑')} <b>GENERATE ACCESS KEY</b>\n\n"
-        f"⏳ <b>Validity</b> : {fmt_days(kg['days'])} <i>(Approve হওয়ার পর)</i>\n"
+        f"🔓 <b>Shared access</b> : {fmt_days(kg['days'])} <i>(after redeem)</i>\n"
         f"👥 <b>Uses / key</b> : {kg['uses'] if kg['uses'] else '∞'}\n"
         f"🔢 <b>Keys to create</b> : {kg['count']}\n"
         f"📊 <b>Account limit</b> : {'Default' if lim == -1 else (lim if lim else 'Unlimited')}\n"
-        f"⚡ <b>Skip approval</b> : {'Yes' if kg['skip'] else 'No'}\n"
         f"📝 <b>Note</b> : {html_escape(kg['note'] or '—')}\n\n"
-        "অপশন বেছে <b>Generate</b> চাপুন 👇"
+        "Pick the options, then tap <b>Generate</b> 👇"
     )
 
 
@@ -3528,7 +4427,7 @@ def kg_kb(kg: dict) -> InlineKeyboardMarkup:
     uses_l = lambda v: "♾" if v == 0 else str(v)
     lim_l = lambda v: "Default" if v == -1 else ("♾" if v == 0 else str(v))
     return InlineKeyboardMarkup([
-        head("⏳ Validity (days)"),
+        head("🔓 Shared access (days)"),
         opt_row("days", (1, 7, 30, 90, 0), days_l),
         head("👥 Uses per key"),
         opt_row("uses", (1, 5, 10, 50, 0), uses_l),
@@ -3536,9 +4435,7 @@ def kg_kb(kg: dict) -> InlineKeyboardMarkup:
         opt_row("count", (1, 5, 10, 20), str),
         head("📊 Account limit per user"),
         opt_row("limit", (-1, 1, 3, 5, 10, 0), lim_l),
-        [ib("skip", f"Skip approval: {'ON' if kg['skip'] else 'OFF'}", "ap:kg:s",
-            style="success" if kg["skip"] else "primary"),
-         ib("note", "Note", "ap:kg:n", style="primary")],
+        [ib("note", "Note", "ap:kg:n", style="primary")],
         [ib("generate", "Generate", "ap:kg:go", style="success")],
         _back_row(),
     ])
@@ -3559,7 +4456,7 @@ async def _ap_kg(q, ctx, a):
         kg["skip"] = not kg["skip"]
     elif what == "n":
         ctx.user_data["await"] = {"t": "knote"}
-        await q.message.reply_text("📝 Key-র জন্য একটি Note লিখুন (যেমন কাকে দিচ্ছেন)\n\nবাতিল: /cancel")
+        await q.message.reply_text("📝 Send a note for this key (e.g. who it is for)\n\nSend /cancel to abort.")
         return
     elif what == "go":
         codes = []
@@ -3573,8 +4470,8 @@ async def _ap_kg(q, ctx, a):
         await q.message.reply_text(
             f"✅ <b>{len(codes)} KEY GENERATED</b>\n\n{body}\n\n"
             f"⏳ Validity : {fmt_days(kg['days'])}  •  👥 Uses : {kg['uses'] if kg['uses'] else '∞'}\n"
-            f"⚡ Skip approval : {'Yes' if kg['skip'] else 'No'}\n\n"
-            "<i>Key-তে ট্যাপ করলেই কপি হবে।</i>",
+            "\n"
+            "<i>Tap a key to copy it.</i>",
             parse_mode="HTML",
         )
         kg["note"] = ""
@@ -3591,7 +4488,7 @@ async def _ap_users(q, ctx, a):
     title = {"all": "ALL USERS", "pending": "PENDING REQUESTS", "blocked": "BLOCKED USERS",
              "approved": "APPROVED USERS", "expired": "EXPIRED USERS"}.get(flt, "USERS")
     if not rows_all:
-        await _ap_edit(q, f"👥 <b>{title}</b>\n\nকেউ নেই।", InlineKeyboardMarkup([_back_row()]))
+        await _ap_edit(q, f"👥 <b>{title}</b>\n\nNo users here.", InlineKeyboardMarkup([_back_row()]))
         return
     rows = []
     for uid, u, st in chunk:
@@ -3607,7 +4504,7 @@ async def _ap_users(q, ctx, a):
     ]
     rows.append(flt_row)
     rows.append(_back_row())
-    await _ap_edit(q, f"👥 <b>{title}</b>  ({len(rows_all)})\n\nইউজারে চাপ দিন 👇", InlineKeyboardMarkup(rows))
+    await _ap_edit(q, f"👥 <b>{title}</b>  ({len(rows_all)})\n\nTap a user 👇", InlineKeyboardMarkup(rows))
 
 
 def user_card(uid: int, notice: str = "") -> str:
@@ -3627,8 +4524,10 @@ def user_card(uid: int, notice: str = "") -> str:
         f"👤 {user_tag(uid, u)}\n"
         f"🆔 <code>{uid}</code>\n"
         f"📌 <b>Status</b> : {STATUS_ICON.get(st, '•')} {st.upper()}\n"
-        f"⏳ <b>Validity</b> : {fmt_left(u.get('expires_at')) if st in ('approved', 'expired') else '—'}\n"
-        f"🔑 <b>Key</b> : <code>{html_escape(code) if code else '—'}</code>\n"
+        f"💎 <b>Plan</b> : {plan_name(uid)}\n"
+        f"🔓 <b>Shared access</b> : {shared_left(u)}\n"
+        f"📱 <b>Own accounts</b> : {len(user_accounts(uid))}\n"
+        f"🔑 <b>Last key</b> : <code>{html_escape(code) if code else '—'}</code>\n"
         f"📊 <b>Account limit</b> : {lim_txt}\n"
         f"🔴 <b>Live joins</b> : {stats.get('live_joins', 0)}   🟢 <b>Ch/Grp joins</b> : {stats.get('ch_joins', 0)}\n"
         f"✅ <b>Approved</b> : {fmt_ts(u.get('approved_at'))}\n"
@@ -3650,11 +4549,12 @@ def user_kb_admin(uid: int) -> InlineKeyboardMarkup:
                          ib("reject", "Reject", f"ap:no:{uid}", style="danger")])
         else:
             rows.append([
-                Btn("+7d", callback_data=f"ap:ext:{uid}:7", style="primary"),
-                Btn("+30d", callback_data=f"ap:ext:{uid}:30", style="primary"),
-                Btn("♾ Lifetime", callback_data=f"ap:ext:{uid}:0", style="primary"),
+                Btn("🔓 +7d", callback_data=f"ap:sh:{uid}:7", style="primary"),
+                Btn("🔓 +30d", callback_data=f"ap:sh:{uid}:30", style="primary"),
+                Btn("🔓 ♾", callback_data=f"ap:sh:{uid}:0", style="primary"),
             ])
-            rows.append([ib("revoke", "Revoke", f"ap:rv:{uid}", style="danger")])
+            rows.append([ib("revoke", "Revoke Shared", f"ap:shx:{uid}", style="danger"),
+                         ib("revoke", "Revoke Access", f"ap:rv:{uid}", style="danger")])
         rows.append([ib("limit", "Set Limit", f"ap:lim:{uid}", style="primary"),
                      ib("message", "Message", f"ap:msg:{uid}", style="primary")])
         rows.append([ib("block", "Block", f"ap:bl:{uid}", style="danger")])
@@ -3665,7 +4565,7 @@ def user_kb_admin(uid: int) -> InlineKeyboardMarkup:
 
 async def _show_user(q, uid: int, notice: str = ""):
     if not get_user(uid):
-        await _ap_edit(q, "⚠️ ইউজার পাওয়া যায়নি।", InlineKeyboardMarkup([_back_row("ap:users:all:0")]))
+        await _ap_edit(q, "⚠️ User not found.", InlineKeyboardMarkup([_back_row("ap:users:all:0")]))
         return
     await _ap_edit(q, user_card(uid, notice), user_kb_admin(uid))
 
@@ -3681,10 +4581,10 @@ async def _ap_approve(q, ctx, a):
         return "⚠️ User not found"
     st = _user_status(u)
     if st == "approved":
-        await _show_user(q, uid, "ℹ️ আগে থেকেই Approved।")
+        await _show_user(q, uid, "ℹ️ Already approved.")
         return
     if st == "blocked":
-        return "🚫 আগে Unblock করুন"
+        return "🚫 Unblock first"
     await approve_user(ctx.bot, uid, q.from_user.id)
     await _show_user(q, uid, f"✅ Approved by {html_escape(q.from_user.first_name or str(q.from_user.id))}")
 
@@ -3695,7 +4595,7 @@ async def _ap_reject(q, ctx, a):
     if not u:
         return "⚠️ User not found"
     if _user_status(u) == "approved":
-        await _show_user(q, uid, "ℹ️ ইনি আগেই Approved — Revoke ব্যবহার করুন।")
+        await _show_user(q, uid, "ℹ️ Already approved — use Revoke.")
         return
     await reject_user(ctx.bot, uid, q.from_user.id)
     await _show_user(q, uid, f"❌ Rejected by {html_escape(q.from_user.first_name or str(q.from_user.id))}")
@@ -3704,7 +4604,7 @@ async def _ap_reject(q, ctx, a):
 async def _ap_block(q, ctx, a):
     uid = int(a[0])
     if is_admin_user(uid):
-        return "⛔ Admin-কে Block করা যাবে না"
+        return "⛔ Admins cannot be blocked"
     if not await block_user(ctx.bot, uid, q.from_user.id):
         return "⚠️ User not found"
     await _show_user(q, uid, "🚫 Blocked")
@@ -3724,29 +4624,18 @@ async def _ap_revoke(q, ctx, a):
     await _show_user(q, uid, "⛔ Access revoked")
 
 
-async def _ap_extend(q, ctx, a):
+async def _ap_shared_grant(q, ctx, a):
     uid, days = int(a[0]), int(a[1])
-    u = get_user(uid)
-    if not u:
+    if not await grant_shared(ctx.bot, uid, days, q.from_user.id):
         return "⚠️ User not found"
-    if days == 0:
-        u["expires_at"] = None
-        msg = "♾ এখন আপনার Access <b>Lifetime</b>!"
-    else:
-        if u.get("expires_at") is None and u.get("status") == "approved":
-            return "ℹ️ ইনি আগে থেকেই Lifetime"
-        base = max(now_ts(), u.get("expires_at") or now_ts())
-        u["expires_at"] = base + days * 86400
-        msg = f"⏳ আপনার Access <b>{days} দিন</b> বাড়ানো হয়েছে।"
-    if u.get("status") != "approved":
-        u["status"] = "approved"
-    save_users()
-    log_event(f"⏳ {u.get('name')} ({uid}) extended {days}d by {q.from_user.id}")
-    try:
-        await safe_send(partial(ctx.bot.send_message, uid), f"🎉 {msg}\n\n{plan_text(uid)}", reply_markup=user_kb())
-    except Exception:
-        pass
-    await _show_user(q, uid, "⏳ Updated")
+    await _show_user(q, uid, "🔓 Shared access updated")
+
+
+async def _ap_shared_revoke(q, ctx, a):
+    uid = int(a[0])
+    if not await revoke_shared(ctx.bot, uid, q.from_user.id):
+        return "⚠️ User not found"
+    await _show_user(q, uid, "🔒 Shared access revoked")
 
 
 async def _ap_limit_menu(q, ctx, a):
@@ -3762,7 +4651,7 @@ async def _ap_limit_menu(q, ctx, a):
         _back_row(f"ap:u:{uid}"),
     ]
     await _ap_edit(
-        q, "📊 <b>ACCOUNT LIMIT</b>\n\nএই ইউজার একবারে সর্বোচ্চ কয়টা account ব্যবহার করতে পারবে?",
+        q, "📊 <b>ACCOUNT LIMIT</b>\n\nHow many accounts may this user use per join (shared mode)?",
         InlineKeyboardMarkup(rows),
     )
 
@@ -3779,18 +4668,18 @@ async def _ap_limit_set(q, ctx, a):
 
 async def _ap_limit_custom(q, ctx, a):
     ctx.user_data["await"] = {"t": "limit", "uid": int(a[0])}
-    await q.message.reply_text("📊 সংখ্যা লিখুন (0 = আনলিমিটেড)\n\nবাতিল: /cancel")
+    await q.message.reply_text("📊 Send a number (0 = unlimited)\n\nSend /cancel to abort.")
 
 
 async def _ap_msg_user(q, ctx, a):
     ctx.user_data["await"] = {"t": "umsg", "uid": int(a[0])}
-    await q.message.reply_text("✉️ ইউজারকে যে মেসেজ পাঠাতে চান সেটি দিন (টেক্সট/ছবি/যেকোনো)\n\nবাতিল: /cancel")
+    await q.message.reply_text("✉️ Send the message for this user (text / photo / anything)\n\nSend /cancel to abort.")
 
 
 async def _ap_user_del(q, ctx, a):
     uid = int(a[0])
     await _ap_edit(
-        q, f"⚠️ <b>CONFIRM DELETE</b>\n\n{user_tag(uid)} (<code>{uid}</code>)\n\nএই ইউজারের রেকর্ড মুছে ফেলবেন?",
+        q, f"⚠️ <b>CONFIRM DELETE</b>\n\n{user_tag(uid)} (<code>{uid}</code>)\n\nDelete this user record?",
         InlineKeyboardMarkup([[
             ib("confirm", "Yes, Delete", f"ap:udy:{uid}", style="danger"),
             ib("cancel", "Cancel", f"ap:u:{uid}", style="success"),
@@ -3809,18 +4698,16 @@ async def _ap_user_del_yes(q, ctx, a):
 
 async def _ap_find(q, ctx, a):
     ctx.user_data["await"] = {"t": "find"}
-    await q.message.reply_text("🔎 ইউজারের ID / @username / নাম / Key লিখুন\n\nবাতিল: /cancel")
+    await q.message.reply_text("🔎 Send the user ID / @username / name / key\n\nSend /cancel to abort.")
 
 
 # ── 💎 EMOJI MANAGER (Admin Panel → Emoji Manager) ────────────────────────────
-# কোড না ছুঁয়ে বটের ভিতর থেকেই সব emoji-র জায়গায় Premium emoji বসানো যায়।
-# ডাটা DATA_DIR/emoji.json-এ সেভ হয় এবং সঙ্গে সঙ্গে (real-time) কাজ করে।
 EM_PER_PAGE = {"m": 20, "s": 12}
 _EMOJI_CACHE = None
 
 
 def _collect_emojis() -> list:
-    """বটের সোর্স-কোড স্ক্যান করে যতগুলো emoji ব্যবহার হয় সব (বেশি ব্যবহৃত আগে)।"""
+    """Scan the bot source and return every emoji used (most used first)."""
     global _EMOJI_CACHE
     if _EMOJI_CACHE is not None:
         return _EMOJI_CACHE
@@ -3868,7 +4755,7 @@ def _em_clear(kind: str, key: str):
 
 
 def _em_disp(kind: str, key: str) -> str:
-    """ইউজারকে দেখানোর নাম: emoji নিজেই, অথবা স্লটের নাম।"""
+    """Display name: the emoji itself, or the slot name."""
     if kind == "m":
         return key
     return f"{FALLBACK_EMOJI.get(key, '•')} <code>{key}</code>"
@@ -3899,12 +4786,12 @@ def em_home_text() -> str:
         f"💬 <b>Message emojis set</b> : {m_set} / {m_all}\n"
         f"🔘 <b>Button slots set</b> : {s_set} / {s_all}"
         "</blockquote>\n\n"
-        "<b>কীভাবে ব্যবহার করবেন</b>\n"
-        "1️⃣ একটা তালিকা খুলুন\n"
-        "2️⃣ যে emoji-র জায়গায় Premium বসাতে চান তাতে চাপুন\n"
-        "3️⃣ তারপর একটি Premium emoji পাঠান — সঙ্গে সঙ্গে সেভ ও চালু\n\n"
-        "💬 <b>All Emojis</b> = বটের সব মেসেজ ও বাটনের সাধারণ emoji (যেমন ✅ ➡ Premium)\n"
-        "🔘 <b>Button Slots</b> = আলাদা আলাদা বাটনের জন্য নিজস্ব Premium emoji"
+        "<b>How to use</b>\n"
+        "1️⃣ Open a list\n"
+        "2️⃣ Tap the emoji you want to replace\n"
+        "3️⃣ Send a Premium emoji — it is saved and live instantly\n\n"
+        "💬 <b>All Emojis</b> = every normal emoji used in messages and buttons\n"
+        "🔘 <b>Button Slots</b> = a separate Premium emoji for each individual button"
     )
 
 
@@ -3940,7 +4827,7 @@ def _em_list_view(kind: str, page: int):
     text = (
         f"<b>{title}</b>  ({page + 1}/{pages})\n\n"
         "<blockquote expandable>" + "\n".join(lines) + "</blockquote>\n\n"
-        "👇 যেটায় Premium emoji বসাতে চান সেটায় চাপুন (✓ = সেট আছে)"
+        "👇 Tap the one you want to replace (✓ = already set)"
     )
     rows, row = [], []
     for it in chunk:
@@ -3969,11 +4856,11 @@ def _em_prompt_text(kind: str, key: str, header: str = "") -> str:
     cur = _em_get(kind, key)
     return (
         f"{header}💎 <b>SET PREMIUM EMOJI</b>\n\n"
-        f"<blockquote>🎯 <b>এখন সেট হচ্ছে</b> : {_em_disp(kind, key)}\n"
-        f"📌 <b>বর্তমান</b> : {_em_preview(kind, key)}</blockquote>\n\n"
-        "👉 এখন একটি <b>Premium emoji</b> পাঠান — সঙ্গে সঙ্গে সেভ হবে।\n"
-        "<i>একসাথে অনেকগুলো পাঠালে এখান থেকে ক্রমানুসারে পরের গুলোতেও বসে যাবে।</i>\n\n"
-        "বাতিল: /cancel"
+        f"<blockquote>🎯 <b>Setting now</b> : {_em_disp(kind, key)}\n"
+        f"📌 <b>Current</b> : {_em_preview(kind, key)}</blockquote>\n\n"
+        "👉 Send a <b>Premium emoji</b> now — it is saved instantly.\n"
+        "<i>Send several at once and they fill the next slots in order.</i>\n\n"
+        "Send /cancel to abort."
     )
 
 
@@ -4012,7 +4899,7 @@ async def _ap_em_next(q, ctx, a):
     i = items.index(key) + 1
     if i >= len(items):
         ctx.user_data.pop("await", None)
-        await _ap_edit(q, "✅ <b>সব শেষ!</b>", InlineKeyboardMarkup([_back_row("ap:em")]))
+        await _ap_edit(q, "✅ <b>All done!</b>", InlineKeyboardMarkup([_back_row("ap:em")]))
         return
     nk = items[i]
     ctx.user_data["await"] = {"t": "emoji", "kind": kind, "key": nk}
@@ -4030,8 +4917,8 @@ async def _ap_em_toggle(q, ctx, a):
 
 async def _ap_em_reset(q, ctx, a):
     await _ap_edit(
-        q, "⚠️ <b>CONFIRM RESET</b>\n\nঅ্যাডমিন প্যানেল থেকে সেট করা সব Premium emoji মুছে ফেলবেন?\n"
-           "(কোডে বসানো ডিফল্ট ID ফিরে আসবে)",
+        q, "⚠️ <b>CONFIRM RESET</b>\n\nRemove every Premium emoji set from the admin panel?\n"
+           "(IDs written in the code come back)",
         InlineKeyboardMarkup([[
             ib("confirm", "Yes, Reset", "ap:emry", style="danger"),
             ib("cancel", "Cancel", "ap:em", style="success"),
@@ -4051,7 +4938,7 @@ async def _ap_em_reset_yes(q, ctx, a):
 
 
 async def em_handle_input(msg, ctx, aw, user_id: int):
-    """Admin Premium emoji পাঠালে এখানে আসে (pre_input থেকে)।"""
+    """Called when an admin sends a Premium emoji (from pre_input)."""
     ents = list(msg.entities or []) + list(getattr(msg, "caption_entities", None) or [])
     ids = [e.custom_emoji_id for e in ents
            if getattr(e, "type", "") == "custom_emoji" and getattr(e, "custom_emoji_id", None)]
@@ -4060,7 +4947,7 @@ async def em_handle_input(msg, ctx, aw, user_id: int):
         ctx.user_data["await"] = aw
         await safe_send(
             msg.reply_text,
-            "⚠️ <b>এটা Premium emoji নয়।</b>\nএকটি Premium emoji পাঠান (বা /cancel)।",
+            "⚠️ <b>That is not a Premium emoji.</b>\nSend a Premium emoji (or /cancel).",
             reply_markup=_em_prompt_kb(kind, key),
         )
         return
@@ -4088,11 +4975,10 @@ async def em_handle_input(msg, ctx, aw, user_id: int):
         await safe_send(msg.reply_text, _em_prompt_text(kind, nk, header), reply_markup=_em_prompt_kb(kind, nk))
     else:
         await safe_send(
-            msg.reply_text, header + "🎉 <b>সব emoji শেষ!</b>",
+            msg.reply_text, header + "🎉 <b>All emojis done!</b>",
             reply_markup=InlineKeyboardMarkup([_back_row("ap:em")]),
         )
 
-    # বাটনের emoji বদলালে নিচের কিবোর্ডও সঙ্গে সঙ্গে নতুন করে পাঠাই
     btn_emojis = {_ekey(v) for v in FALLBACK_EMOJI.values()}
     if kind == "s" or any(_ekey(k) in btn_emojis for k in saved):
         await msg.reply_text("🔄 Keyboard updated", reply_markup=main_kb(user_id))
@@ -4104,11 +4990,11 @@ def settings_text() -> str:
     lim = s.get("default_limit", 0)
     return (
         "⚙️ <b>SETTINGS</b>\n\n"
-        f"🔑 <b>Access Key Required</b> : {_on(s['key_required'])}\n"
         f"✅ <b>Approval Required</b> : {_on(s['approval_required'])}\n"
         f"🛠️ <b>Maintenance Mode</b> : {_on(s['maintenance'])}\n"
         f"🔔 <b>Notify Admins</b> : {_on(s['notify_admins'])}\n"
-        f"📊 <b>Default account limit</b> : {lim if lim else 'Unlimited'}\n"
+        f"📊 <b>Shared per-join limit</b> : {lim if lim else 'Unlimited'}\n"
+        f"📱 <b>Max accounts per user</b> : {s.get('max_user_accounts', 10) or 'Unlimited'}\n"
         f"💬 <b>Support contact</b> : {support_contact()}\n"
         f"📝 <b>Welcome message</b> : {'Custom' if s.get('welcome_text') else 'Default'}"
     )
@@ -4121,14 +5007,14 @@ def settings_kb() -> InlineKeyboardMarkup:
                    style="success" if v else "danger")]
 
     return InlineKeyboardMarkup([
-        tg("key_required", "Access Key"),
         tg("approval_required", "Approval"),
         tg("maintenance", "Maintenance"),
         tg("notify_admins", "Notify Admins"),
         [ib("edit", "Welcome Msg", "ap:setw", style="primary"),
          ib("edit", "Maint. Text", "ap:setm", style="primary")],
         [ib("edit", "Support", "ap:setc", style="primary"),
-         ib("limit", "Default Limit", "ap:dl", style="primary")],
+         ib("limit", "Shared Limit", "ap:dl", style="primary")],
+        [ib("limit", "Max Accounts / User", "ap:ml", style="primary")],
         [ib("refresh", "Reset Welcome", "ap:setwr", style="danger")],
         _back_row(),
     ])
@@ -4140,7 +5026,7 @@ async def _ap_settings(q, ctx, a):
 
 async def _ap_setting_toggle(q, ctx, a):
     name = a[0]
-    if name not in ("key_required", "approval_required", "maintenance", "notify_admins"):
+    if name not in ("approval_required", "maintenance", "notify_admins"):
         return "⚠️ Unknown setting"
     SETTINGS[name] = not SETTINGS.get(name)
     save_settings()
@@ -4152,12 +5038,12 @@ async def _ap_setting_toggle(q, ctx, a):
 async def _ap_set_welcome(q, ctx, a):
     ctx.user_data["await"] = {"t": "welcome"}
     await q.message.reply_text(
-        "📝 <b>নতুন Welcome মেসেজ</b> পাঠান।\n\n"
-        "• Telegram-এর Bold/Italic/Link ফরম্যাটিং কাজ করবে\n"
-        "• Premium emoji পাঠালে সেটাও মেসেজে দেখাবে\n"
-        "• ইউজারের Username মেসেজের <b>একদম নিচে</b> নিজে থেকেই বসবে\n"
-        "• ডিফল্টে ফিরতে লিখুন: <code>default</code>\n\n"
-        "বাতিল: /cancel",
+        "📝 Send the <b>new welcome message</b>.\n\n"
+        "• Telegram bold / italic / link formatting works\n"
+        "• Premium emoji you send are kept in the message\n"
+        "• The user's username card is always added <b>at the bottom</b>\n"
+        "• To go back to the default send: <code>default</code>\n\n"
+        "Send /cancel to abort.",
         parse_mode="HTML",
     )
 
@@ -4172,15 +5058,15 @@ async def _ap_reset_welcome(q, ctx, a):
 async def _ap_set_maint(q, ctx, a):
     ctx.user_data["await"] = {"t": "maint"}
     await q.message.reply_text(
-        "🛠️ Maintenance চালু থাকলে ইউজারদের যে মেসেজ দেখাবে সেটি পাঠান।\n"
-        "ডিফল্টে ফিরতে লিখুন: <code>default</code>\n\nবাতিল: /cancel",
+        "🛠️ Send the message users will see while maintenance mode is ON.\n"
+        "To go back to the default send: <code>default</code>\n\nSend /cancel to abort.",
         parse_mode="HTML",
     )
 
 
 async def _ap_set_contact(q, ctx, a):
     ctx.user_data["await"] = {"t": "contact"}
-    await q.message.reply_text("💬 Support username দিন (যেমন @yourname)\n\nবাতিল: /cancel")
+    await q.message.reply_text("💬 Send the support username (e.g. @yourname)\n\nSend /cancel to abort.")
 
 
 async def _ap_default_limit(q, ctx, a):
@@ -4190,8 +5076,8 @@ async def _ap_default_limit(q, ctx, a):
         _back_row("ap:set"),
     ]
     await _ap_edit(
-        q, "📊 <b>DEFAULT ACCOUNT LIMIT</b>\n\nনতুন ইউজাররা একবারে সর্বোচ্চ কয়টা account ব্যবহার করতে পারবে?\n"
-           "(ইউজার-ভিত্তিক / Key-ভিত্তিক limit থাকলে সেটাই প্রাধান্য পাবে)",
+        q, "📊 <b>SHARED PER-JOIN LIMIT</b>\n\nHow many shared-pool accounts may a user use per join?\n"
+           "(a per-user or per-key limit overrides this)",
         InlineKeyboardMarkup(rows),
     )
 
@@ -4205,7 +5091,31 @@ async def _ap_default_limit_set(q, ctx, a):
 
 async def _ap_default_limit_custom(q, ctx, a):
     ctx.user_data["await"] = {"t": "deflimit"}
-    await q.message.reply_text("📊 সংখ্যা লিখুন (0 = আনলিমিটেড)\n\nবাতিল: /cancel")
+    await q.message.reply_text("📊 Send a number (0 = unlimited)\n\nSend /cancel to abort.")
+
+
+async def _ap_max_acc(q, ctx, a):
+    rows = [
+        [Btn(str(n) if n else "♾", callback_data=f"ap:mls:{n}") for n in (0, 1, 3, 5, 10, 20, 50)],
+        [ib("edit", "Custom number", "ap:mlc", style="primary")],
+        _back_row("ap:set"),
+    ]
+    await _ap_edit(
+        q, "📱 <b>MAX ACCOUNTS PER USER</b>\n\nHow many accounts may a normal user add to their own list?",
+        InlineKeyboardMarkup(rows),
+    )
+
+
+async def _ap_max_acc_set(q, ctx, a):
+    SETTINGS["max_user_accounts"] = max(0, int(a[0]))
+    save_settings()
+    await _ap_edit(q, settings_text(), settings_kb())
+    return "✅ Saved"
+
+
+async def _ap_max_acc_custom(q, ctx, a):
+    ctx.user_data["await"] = {"t": "maxacc"}
+    await q.message.reply_text("📱 Send a number (0 = unlimited)\n\nSend /cancel to abort.")
 
 
 # ── Broadcast ─────────────────────────────────────────────────────────────────
@@ -4229,7 +5139,7 @@ async def _ap_bc(q, ctx, a):
     n_app = len(_bc_recipients("approved"))
     n_all = len(_bc_recipients("all"))
     await _ap_edit(
-        q, "📢 <b>BROADCAST</b>\n\nকাদের মেসেজ পাঠাবেন?",
+        q, "📢 <b>BROADCAST</b>\n\nWho should receive the message?",
         InlineKeyboardMarkup([
             [Btn(f"✅ Approved users ({n_app})", callback_data="ap:bca:approved", style="success")],
             [Btn(f"👥 All users ({n_all})", callback_data="ap:bca:all", style="primary")],
@@ -4241,7 +5151,7 @@ async def _ap_bc(q, ctx, a):
 async def _ap_bc_aud(q, ctx, a):
     ctx.user_data["await"] = {"t": "bc", "aud": a[0]}
     await q.message.reply_text(
-        "📢 যে মেসেজটি পাঠাতে চান সেটি দিন (টেক্সট / ছবি / ভিডিও / ফাইল — যেকোনো)।\n\nবাতিল: /cancel"
+        "📢 Send the message to broadcast (text / photo / video / file).\n\nSend /cancel to abort."
     )
 
 
@@ -4304,7 +5214,7 @@ async def _ap_stats(q, ctx, a):
 async def _ap_activity(q, ctx, a):
     last = ACTIVITY[-15:][::-1]
     if not last:
-        body = "<i>কোনো অ্যাক্টিভিটি নেই।</i>"
+        body = "<i>No activity yet.</i>"
     else:
         body = "\n".join(f"<code>{fmt_ts(e['t'])}</code>\n{html_escape(e['e'])}\n" for e in last)
     await _ap_edit(q, f"📜 <b>ACTIVITY LOG</b>\n\n{body}", InlineKeyboardMarkup([_back_row()]))
@@ -4313,7 +5223,7 @@ async def _ap_activity(q, ctx, a):
 async def _ap_live(q, ctx, a):
     if not live_sessions:
         await _ap_edit(
-            q, "🟢 <b>LIVE SESSIONS</b>\n\nএখন কোনো Live session চালু নেই।",
+            q, "🟢 <b>LIVE SESSIONS</b>\n\nNo live session is running right now.",
             InlineKeyboardMarkup([[ib("refresh", "Refresh", "ap:live", style="success")], _back_row()]),
         )
         return
@@ -4368,7 +5278,7 @@ async def _ap_add_admin(q, ctx, a):
     if q.from_user.id not in OWNER_IDS:
         return "⛔ Owner only"
     ctx.user_data["await"] = {"t": "addadm"}
-    await q.message.reply_text("➕ নতুন Admin-এর Telegram User ID দিন\n\nবাতিল: /cancel")
+    await q.message.reply_text("➕ Send the Telegram user ID of the new admin\n\nSend /cancel to abort.")
 
 
 async def _ap_backup(q, ctx, a):
@@ -4383,7 +5293,7 @@ async def _ap_backup(q, ctx, a):
     await q.message.reply_document(
         document=buf,
         filename=f"ba-vc-joiner-backup-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.zip",
-        caption="💾 Full backup (accounts, users, keys, settings).\n⚠️ এতে session string আছে — গোপন রাখুন।",
+        caption="💾 Full backup (accounts, users, keys, settings).\n⚠️ Contains session strings — keep it private.",
     )
     return "💾 Backup sent"
 
@@ -4412,13 +5322,15 @@ async def _ap_cleanup(q, ctx, a):
 AP_ROUTES = {
     "home": _ap_home, "x": _ap_close, "noop": _ap_noop,
     "keys": _ap_keys, "k": _ap_key, "kt": _ap_key_toggle, "kd": _ap_key_del, "kdy": _ap_key_del_yes,
-    "kg": None,  # নিচে আলাদাভাবে (সাব-অ্যাকশন থাকলে _ap_kg, না থাকলে _ap_kg_open)
+    "kg": None,  # handled separately in admin_cb (_ap_kg with args, _ap_kg_open without)
     "users": _ap_users, "u": _ap_user,
     "ok": _ap_approve, "no": _ap_reject, "bl": _ap_block, "ub": _ap_unblock, "rv": _ap_revoke,
-    "ext": _ap_extend, "lim": _ap_limit_menu, "limset": _ap_limit_set, "limc": _ap_limit_custom,
+    "lim": _ap_limit_menu, "limset": _ap_limit_set, "limc": _ap_limit_custom,
     "msg": _ap_msg_user, "ud": _ap_user_del, "udy": _ap_user_del_yes, "find": _ap_find,
     "set": _ap_settings, "st": _ap_setting_toggle, "setw": _ap_set_welcome, "setwr": _ap_reset_welcome,
     "setm": _ap_set_maint, "setc": _ap_set_contact,
+    "ml": _ap_max_acc, "mls": _ap_max_acc_set, "mlc": _ap_max_acc_custom,
+    "sh": _ap_shared_grant, "shx": _ap_shared_revoke,
     "dl": _ap_default_limit, "dls": _ap_default_limit_set, "dlc": _ap_default_limit_custom,
     "bc": _ap_bc, "bca": _ap_bc_aud, "bcgo": _ap_bc_go, "bcx": _ap_bc_cancel,
     "stats": _ap_stats, "act": _ap_activity, "live": _ap_live, "liveleave": _ap_live_leave,
@@ -4450,9 +5362,9 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         logging.exception(f"[ADMIN_CB] {q.data}")
         if isinstance(e, TelegramError) and _is_emoji_error(e):
             _disable_custom_emoji(str(e))
-            toast = "⚠️ Emoji ID error — আবার চাপুন"
+            toast = "⚠️ Emoji ID error — tap again"
         else:
-            toast = "⚠️ Error, আবার চেষ্টা করুন"
+            toast = "⚠️ Error, please try again"
     try:
         await q.answer(toast or "")
     except Exception:
@@ -4460,6 +5372,14 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ── Text inputs triggered from the panel (group -1, any conversation state) ──
+USER_AWAIT = {
+    "key": await_key,
+    "sess": await_session,
+    "qr2fa": await_qr2fa,
+    "react_link": await_react_link,
+    "react_count": await_react_count,
+}
+
 def _nav_kb(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([list(r) for r in rows])
 
@@ -4470,14 +5390,31 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or not is_admin_user(user.id):
-        ctx.user_data.pop("await", None)
+    if not msg or not user:
         return
     if msg.text and is_menu_button(msg.text):
         ctx.user_data.pop("await", None)
         return
 
     kind = aw.get("t")
+    handler = USER_AWAIT.get(kind)
+    if handler:
+        if not has_access_uid(user.id):
+            ctx.user_data.pop("await", None)
+            return
+        ctx.user_data.pop("await", None)
+        try:
+            await handler(update, ctx, aw)
+        except ApplicationHandlerStop:
+            raise
+        except Exception as e:
+            logging.exception("[USER_AWAIT]")
+            await msg.reply_text(f"❌ Error: {type(e).__name__}")
+        raise ApplicationHandlerStop
+    if not is_admin_user(user.id):
+        ctx.user_data.pop("await", None)
+        return
+
     text = (msg.text or "").strip()
     ctx.user_data.pop("await", None)
     back_panel = ib("back", "Panel", "ap:home", style="primary")
@@ -4487,7 +5424,7 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             res = _find_users(text)
             if not res:
                 await msg.reply_text(
-                    "🔎 কিছু পাওয়া যায়নি।",
+                    "🔎 Nothing found.",
                     reply_markup=_nav_kb([ib("find_user", "Search again", "ap:find", style="primary"), back_panel]),
                 )
             else:
@@ -4501,7 +5438,7 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             n = len(_bc_recipients(aw["aud"]))
             ctx.user_data["bc"] = {"aud": aw["aud"], "chat": msg.chat_id, "mid": msg.message_id}
             await msg.reply_text(
-                f"📢 <b>CONFIRM BROADCAST</b>\n\nউপরের মেসেজটি <b>{n}</b> জনকে পাঠানো হবে।",
+                f"📢 <b>CONFIRM BROADCAST</b>\n\nThe message above will be sent to <b>{n}</b> users.",
                 parse_mode="HTML",
                 reply_markup=_nav_kb([
                     ib("send", f"Send to {n}", "ap:bcgo", style="success"),
@@ -4513,14 +5450,14 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             SETTINGS["welcome_text"] = "" if text.lower() in ("default", "reset") else (msg.text_html or "")
             save_settings()
             log_event(f"📝 welcome message updated by {user.id}")
-            await msg.reply_text("✅ Welcome message সেভ হয়েছে। প্রিভিউ 👇")
+            await msg.reply_text("✅ Welcome message saved. Preview 👇")
             await safe_send(msg.reply_text, build_welcome(user.id, "new"))
             await msg.reply_text("⚙️ Settings", reply_markup=_nav_kb([ib("settings", "Settings", "ap:set", style="primary")]))
 
         elif kind == "maint":
             SETTINGS["maintenance_text"] = "" if text.lower() in ("default", "reset") else (msg.text_html or "")
             save_settings()
-            await safe_send(msg.reply_text, "✅ সেভ হয়েছে। প্রিভিউ 👇\n\n" + maintenance_msg(),
+            await safe_send(msg.reply_text, "✅ Saved. Preview 👇\n\n" + maintenance_msg(),
                             reply_markup=_nav_kb([ib("settings", "Settings", "ap:set", style="primary")]))
 
         elif kind == "contact":
@@ -4529,10 +5466,20 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await safe_send(msg.reply_text, f"✅ Support contact : {support_contact()}",
                             reply_markup=_nav_kb([ib("settings", "Settings", "ap:set", style="primary")]))
 
+        elif kind == "maxacc":
+            if not text.isdigit():
+                ctx.user_data["await"] = aw
+                await msg.reply_text("⚠️ Send a number only (0 = unlimited)")
+            else:
+                SETTINGS["max_user_accounts"] = int(text)
+                save_settings()
+                await msg.reply_text("✅ Saved",
+                                     reply_markup=_nav_kb([ib("settings", "Settings", "ap:set", style="primary")]))
+
         elif kind in ("limit", "deflimit"):
             if not text.isdigit():
                 ctx.user_data["await"] = aw
-                await msg.reply_text("⚠️ শুধু সংখ্যা লিখুন (0 = আনলিমিটেড)")
+                await msg.reply_text("⚠️ Send a number only (0 = unlimited)")
             elif kind == "limit":
                 u = get_user(aw["uid"])
                 if u is not None:
@@ -4557,7 +5504,7 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     await msg.reply_text("❌ user_id must be a number.")
                     raise ApplicationHandlerStop
                 if uid in OWNER_IDS or uid in admins:
-                    await msg.reply_text("⚠️ ইনি আগে থেকেই Admin/Owner।")
+                    await msg.reply_text("⚠️ This user is already an admin / owner.")
                 else:
                     admins.add(uid)
                     save_admins(admins)
@@ -4570,10 +5517,10 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif kind == "umsg":
             try:
                 await ctx.bot.copy_message(chat_id=aw["uid"], from_chat_id=msg.chat_id, message_id=msg.message_id)
-                await msg.reply_text("✅ মেসেজ পাঠানো হয়েছে।",
+                await msg.reply_text("✅ Message sent.",
                                      reply_markup=_nav_kb([ib("profile", "Profile", f"ap:u:{aw['uid']}", style="primary")]))
             except Exception as e:
-                await msg.reply_text(f"❌ পাঠানো যায়নি: {e}")
+                await msg.reply_text(f"❌ Could not send: {e}")
 
         elif kind == "emoji":
             await em_handle_input(msg, ctx, aw, user.id)
@@ -4593,7 +5540,7 @@ async def pre_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Slash commands for admins ─────────────────────────────────────────────────
 async def cmd_genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/genkey [days] [uses] [count] [note...]  — যেমন: /genkey 30 1 5 Rahim"""
+    """/genkey [days] [uses] [count] [note...]  - e.g. /genkey 30 1 5 Rahim"""
     if not is_admin(update):
         return
     args = ctx.args or []
@@ -4621,7 +5568,7 @@ async def _id_cmd(update, ctx, fn, usage):
         return
     uid = int(ctx.args[0])
     if not get_user(uid):
-        await update.message.reply_text("⚠️ এই ইউজার এখনো বটে /start করেননি।")
+        await update.message.reply_text("⚠️ This user has not started the bot yet.")
         return
     ok = await fn(ctx.bot, uid, update.effective_user.id)
     await update.message.reply_text("✅ Done" if ok else "⚠️ Failed")
@@ -4656,15 +5603,27 @@ async def start_health_server():
 
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
+class _MenuFilter(filters.MessageFilter):
+    """Matches only the main-menu button labels (also the bold-unicode ones)."""
+
+    def filter(self, message):
+        return bool(message.text) and is_menu_button(message.text)
+
+
 async def main():
     await start_health_server()
 
-    # concurrent_updates: একজনের লম্বা Join চলার সময় অন্য ইউজার/Admin-এর বাটন আটকে থাকবে না
     if not hasattr(ExtBot, "_post"):
-        logging.warning("PTB internal _post পাওয়া যায়নি — অটো BOLD/Premium বন্ধ থাকবে (বট স্বাভাবিক চলবে)")
+        logging.warning("PTB internal _post not found - auto BOLD / Premium emoji disabled (bot still works)")
+    # concurrent_updates: a long join by one user never blocks the others
     app = Application.builder().bot(PremiumBot(BOT_TOKEN)).concurrent_updates(True).build()
     conv = ConversationHandler(
-        entry_points=[CommandHandler("start", cmd_start)],
+        entry_points=[
+            CommandHandler("start", cmd_start),
+            MessageHandler(_MenuFilter() & ~filters.COMMAND, menu_handler),
+            CallbackQueryHandler(add_phone_cb, pattern=r"^add:phone$"),
+            CallbackQueryHandler(add_import_cb, pattern=r"^add:import$"),
+        ],
         states={
             MAIN_MENU:     [MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler)],
             WAIT_PHONE:    [MessageHandler(filters.TEXT & ~filters.COMMAND, got_phone)],
@@ -4687,13 +5646,20 @@ async def main():
         fallbacks=[CommandHandler("cancel", cmd_cancel)],
         allow_reentry=True,
     )
-    # group -2 : বর্তমান ইউজার ট্র্যাক | group -1 : Admin Panel-এর টেক্সট ইনপুট
+    # group -2: current user tracker | group -1: text inputs of panel / key / session / react flows
     app.add_handler(TypeHandler(Update, track_user), group=-2)
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, pre_input), group=-1)
 
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(admin_cb,              pattern=r"^ap:"))
+    app.add_handler(CallbackQueryHandler(dash_cb,               pattern=r"^dash:"))
+    app.add_handler(CallbackQueryHandler(access_cb,             pattern=r"^acc:(enter|switch)$"))
+    app.add_handler(CallbackQueryHandler(export_cb,             pattern=r"^acc:export$"))
     app.add_handler(CallbackQueryHandler(req_access_cb,         pattern=r"^req_access$"))
+    app.add_handler(CallbackQueryHandler(add_sess_cb,           pattern=r"^add:sess$"))
+    app.add_handler(CallbackQueryHandler(add_qr_cb,             pattern=r"^add:qr$"))
+    app.add_handler(CallbackQueryHandler(add_qr_cancel_cb,      pattern=r"^add:qrx$"))
+    app.add_handler(CallbackQueryHandler(react_pick_cb,         pattern=r"^rx:"))
     app.add_handler(CallbackQueryHandler(live_hand_raise_cb,    pattern=r"^live_hand_raise$"))
     app.add_handler(CallbackQueryHandler(live_leave_cb,         pattern=r"^live_leave$"))
     app.add_handler(CallbackQueryHandler(remove_cb,             pattern=r"^remove:"))
@@ -4714,7 +5680,7 @@ async def main():
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("block",   cmd_block))
     app.add_handler(CommandHandler("unblock", cmd_unblock))
-    # Conversation state না থাকলে (যেমন রিস্টার্টের পর) টেক্সট এখানে আসবে
+    # text without a conversation state (e.g. after a restart)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale_handler))
     app.add_error_handler(on_error)
 
