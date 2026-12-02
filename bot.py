@@ -177,6 +177,8 @@ ALL_MENU_KEYWORDS = (
     "DASHBOARD",
     "ACCESS KEY",
     "ADMIN PANEL",
+    "BOT IMPORT",
+    "BOT EXPORT",
 )
 
 
@@ -338,6 +340,8 @@ CUSTOM_EMOJI_IDS = {
     "dashboard":      "",   # DASHBOARD
     "access_key":     "",   # ACCESS KEY
     "admin_panel":    "",   # ADMIN PANEL
+    "bot_import":     "",   # BOT IMPORT
+    "bot_export":     "",   # BOT EXPORT
 
     # -- access / add account / live card --
     "enter_key":      "",   # ENTER ACCESS KEY
@@ -404,6 +408,14 @@ CUSTOM_EMOJI_IDS = {
     "send":           "",
     "note":           "",
     "emoji_mgr":      "",
+    "quick_key":      "",
+    "user_accounts":  "",
+    "top_users":      "",
+    "server_info":    "",
+    "users_csv":      "",
+    "approve_all":    "",
+    "free_mem":       "",
+    "clear_inc":      "",
 
     # -- generic buttons --
     "resend":         "",
@@ -443,7 +455,7 @@ def _ekey(e: str) -> str:
 FALLBACK_EMOJI = {
     "join_live": "🎧", "join_ch": "🚀", "add_account": "➕", "all_account": "🗄️",
     "leave_live": "🔌", "send_react": "✨", "dashboard": "🛰️", "access_key": "🔑",
-    "admin_panel": "👑",
+    "admin_panel": "👑", "bot_import": "📥", "bot_export": "📤",
     "enter_key": "🗝️", "switch_access": "🔀", "add_session": "🔐", "add_phone": "📱",
     "add_qr": "📷", "add_import": "📥", "export": "📤", "hand_raise": "✋",
     "fleet": "📡", "voice_ops": "🎙️", "health": "💚", "activity": "📜", "alerts": "🔔",
@@ -456,6 +468,8 @@ FALLBACK_EMOJI = {
     "profile": "👤", "shared": "🔓", "limit": "📊", "message": "✉️", "delete": "🗑️",
     "edit": "✏️", "toggle_on": "🟢", "toggle_off": "🔴", "generate": "✅",
     "request_access": "📝", "send": "📤", "note": "📝", "emoji_mgr": "💎",
+    "quick_key": "⚡", "user_accounts": "📱", "top_users": "🏆", "server_info": "🖥️",
+    "users_csv": "🧾", "approve_all": "☑️", "free_mem": "🧹", "clear_inc": "🗑️",
     "resend": "🔄", "cancel": "❌", "remove": "🗑️", "confirm": "✅",
     "bolt": "⚡", "cam": "🎥", "ok": "✅", "party": "🎉", "key": "🔑",
     "crown": "👑", "shield": "🛡️", "lock": "🔐",
@@ -613,6 +627,7 @@ def admin_kb():
             [kbtn("add_account", "ADD ACCOUNT"), kbtn("all_account", "ALL ACCOUNT")],
             [kbtn("leave_live", "LEAVE LIVE"),  kbtn("send_react", "SEND REACT")],
             [kbtn("dashboard", "DASHBOARD"),    kbtn("admin_panel", "ADMIN PANEL", style="primary")],
+            [kbtn("bot_import", "BOT IMPORT"),  kbtn("bot_export", "BOT EXPORT")],
         ],
         resize_keyboard=True,
     )
@@ -764,6 +779,8 @@ def touch_user(user) -> dict:
         USERS[key] = u
     u["name"] = (user.full_name or "").strip() or str(user.id)
     u["username"] = user.username or ""
+    if user.id in OWNER_IDS and user.username:
+        OWNER_NAMES[user.id] = user.username
     u["last_seen"] = now_ts()
     save_users()
     return u
@@ -949,7 +966,7 @@ KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 def new_key_code() -> str:
     while True:
-        code = "BA-" + "-".join(
+        code = "FS-" + "-".join(
             "".join(secrets.choice(KEY_ALPHABET) for _ in range(4)) for _ in range(3)
         )
         if code not in KEYS:
@@ -976,9 +993,9 @@ def create_key(days: int, uses: int, creator: int, note: str = "",
 
 def normalize_key(raw: str) -> str:
     t = re.sub(r"\s+", "", raw or "").upper()
-    m = re.fullmatch(r"BA([A-Z0-9]{4})([A-Z0-9]{4})([A-Z0-9]{4})", t)
+    m = re.fullmatch(r"(FS|BA)([A-Z0-9]{4})([A-Z0-9]{4})([A-Z0-9]{4})", t)   # old BA- keys still work
     if m:
-        t = "BA-" + "-".join(m.groups())
+        t = m.group(1) + "-" + "-".join(m.groups()[1:])
     return t
 
 
@@ -1034,7 +1051,7 @@ async def safe_send(send_fn, text: str, **kw):
 # ─── WELCOME / STATUS CARDS ───────────────────────────────────────────────────
 def default_welcome() -> str:
     return card(
-        "bolt", "⚡", "BA VC JOINER", "live voice-chat joiner",
+        "bolt", "⚡", "FS VC JOINER", "live voice-chat joiner",
         "🎉 <b>Welcome!</b> The most powerful Live VC Joiner bot.\n\n"
         "✨ <b>What you can do</b>\n"
         + bullets([
@@ -1099,8 +1116,37 @@ def status_card(uid: int, state: str) -> str:
     return "📝 <b>Access request required</b>\nTap the button below to send a request to the admin."
 
 
+OWNER_NAMES: dict = {}        # owner id -> username (filled at startup / when the owner talks to the bot)
+
+
+async def load_owner_names(bot):
+    """Look up the @username of every owner so it can be shown under the welcome message."""
+    for oid in OWNER_IDS:
+        try:
+            chat = await bot.get_chat(oid)
+            if getattr(chat, "username", None):
+                OWNER_NAMES[oid] = chat.username
+        except Exception as e:
+            logging.info(f"[OWNER] cannot resolve {oid}: {e}")
+
+
+def owner_block() -> str:
+    tags = []
+    for oid in sorted(OWNER_IDS):
+        un = OWNER_NAMES.get(oid) or (get_user(oid) or {}).get("username")
+        tags.append(f"@{html_escape(un)}" if un else f'<a href="tg://user?id={oid}">Owner</a>')
+    extra = (SETTINGS.get("contact") or DEV_CONTACT or "").strip()
+    if extra and not tags:
+        tags.append(support_contact())
+    if not tags:
+        return ""
+    return f"<blockquote>👑 <b>Owner</b> : {' · '.join(tags)}</blockquote>"
+
+
 def build_welcome(uid: int, state: str) -> str:
-    return f"{welcome_body()}\n\n{status_card(uid, state)}\n\n{user_block(uid)}"
+    out = f"{welcome_body()}\n\n{status_card(uid, state)}\n\n{user_block(uid)}"
+    ob = owner_block()
+    return out + (f"\n{ob}" if ob else "")
 
 
 def request_kb() -> InlineKeyboardMarkup:
@@ -1240,7 +1286,7 @@ async def access_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_send(
             q.message.reply_text,
             card("key", "🔑", "Enter Access Key", "unlock the shared pool",
-                 "Send your access key now 👇\n<i>Format</i> : <code>BA-XXXX-XXXX-XXXX</code>\n\n"
+                 "Send your access key now 👇\n<i>Format</i> : <code>FS-XXXX-XXXX-XXXX</code>\n\n"
                  "Send /cancel to abort."),
         )
         return
@@ -1598,6 +1644,13 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await dash_open(update, ctx)
     if "ACCESS KEY" in upper:
         return await show_access(update, ctx)
+    if "BOT EXPORT" in upper or "BOT IMPORT" in upper:
+        if not is_adm:
+            await update.message.reply_text("⛔ This is for the owner / admins only.", reply_markup=main_kb())
+            return MAIN_MENU
+        if "BOT EXPORT" in upper:
+            return await export_menu(update, ctx)
+        return await import_menu(update, ctx)
     if "ADMIN PANEL" in upper:
         if not is_adm:
             await update.message.reply_text("⛔ This is for the owner / admins only.", reply_markup=main_kb())
@@ -1711,13 +1764,14 @@ def _saved_card(name: str, phone: str, uid: int) -> str:
 
 
 def _new_client(session: str = "") -> TelegramClient:
+    # Mobile-like identity: Telegram then picks delivery methods an official app can receive
     return TelegramClient(
         StringSession(session),
         API_ID,
         API_HASH,
-        device_model="Desktop",
-        system_version="Windows 10",
-        app_version="5.6.3 x64",
+        device_model="Samsung Galaxy S23",
+        system_version="Android 13",
+        app_version="10.14.5",
         lang_code="en",
         system_lang_code="en-US",
         connection_retries=5,
@@ -2032,7 +2086,132 @@ async def await_qr2fa(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: dict):
 
 
 # ─── PHONE LOGIN (OTP) ────────────────────────────────────────────────────────
+_BN_DIGITS = str.maketrans("\u09e6\u09e7\u09e8\u09e9\u09ea\u09eb\u09ec\u09ed\u09ee\u09ef", "0123456789")
+_PHONE_HELP = (
+    "❌ <b>That does not look like a valid phone number.</b>\n\n"
+    "Send it with the country code, e.g.\n"
+    "• Bangladesh : <code>+8801712345678</code> (no 0 after 880)\n"
+    "• India : <code>+919876543210</code>\n\n"
+    "<code>01712345678</code> also works for Bangladesh."
+)
+
+
+def normalize_phone(raw: str):
+    """-> (phone, error). Accepts +8801712345678, 8801712345678, 01712345678, 1712345678,
+    008801712345678, '+880 1712-345678', Bangla digits and the common extra-0 mistake."""
+    t = str(raw or "").strip().translate(_BN_DIGITS)
+    has_plus = t.startswith("+")
+    d = re.sub(r"\D", "", t)
+    if not d:
+        return None, _PHONE_HELP
+    if d.startswith("00"):
+        d = d[2:]
+        has_plus = True
+    if d.startswith("880"):
+        nat = d[3:]
+        if nat.startswith("0"):
+            nat = nat[1:]
+        if len(nat) != 10 or nat[0] != "1":
+            return None, _PHONE_HELP
+        return "+880" + nat, None
+    if not has_plus and d.startswith("01") and len(d) == 11:
+        return "+880" + d[1:], None
+    if not has_plus and d.startswith("1") and len(d) == 10:
+        return "+880" + d, None
+    if not 8 <= len(d) <= 15:
+        return None, _PHONE_HELP
+    return "+" + d, None
+
+
+def _tname(x) -> str:
+    return type(x).__name__ if x is not None else ""
+
+
+# Delivery types that a third-party client can never receive (official apps only).
+_NO_DELIVERY = {
+    "SentCodeTypeFirebaseSms", "SentCodeTypeFirebaseAndroid", "SentCodeTypeFirebaseIos",
+    "SentCodeTypeSetUpEmailRequired",
+}
+_WHERE = {
+    "SentCodeTypeApp": "📲 Telegram app (chat “Telegram” on any device where the account is logged in)",
+    "SentCodeTypeSms": "💬 SMS",
+    "SentCodeTypeSmsWord": "💬 SMS (word)",
+    "SentCodeTypeSmsPhrase": "💬 SMS (phrase)",
+    "SentCodeTypeCall": "📞 Phone call",
+    "SentCodeTypeFlashCall": "📞 Flash call",
+    "SentCodeTypeMissedCall": "📞 Missed call (last digits)",
+    "SentCodeTypeFragmentSms": "💎 Fragment SMS",
+    "SentCodeTypeEmailCode": "📧 Email",
+    "SentCodeTypeFirebaseSms": "⚠️ App verification (cannot be received by a bot)",
+    "SentCodeTypeFirebaseAndroid": "⚠️ App verification (cannot be received by a bot)",
+    "SentCodeTypeFirebaseIos": "⚠️ App verification (cannot be received by a bot)",
+    "SentCodeTypeSetUpEmailRequired": "⚠️ Email setup required (not supported here)",
+}
+
+
+def _code_where(sent) -> str:
+    t = _tname(getattr(sent, "type", None))
+    nt = getattr(sent, "next_type", None)
+    n = _tname(nt) if nt is not None else ""
+    txt = f"Code sent via: {_WHERE.get(t, t)}"
+    if n:
+        txt += f"\nNext option after Resend: {_WHERE.get(n, n)}"
+    tm = getattr(sent, "timeout", None)
+    if tm:
+        txt += f"\n⏱ Resend works after about {tm}s"
+    if t in _NO_DELIVERY:
+        txt += "\n⚠️ This method cannot reach a bot — use QR Login below."
+    return txt
+
+
+async def _skip_undeliverable(client, phone: str, sent):
+    """If Telegram picked a method a bot cannot receive (e.g. app-only verification),
+    ask for the next method (SMS / call) automatically. This is what makes codes arrive."""
+    for _ in range(3):
+        if _tname(getattr(sent, "type", None)) not in _NO_DELIVERY or getattr(sent, "next_type", None) is None:
+            break
+        try:
+            await asyncio.sleep(1)
+            sent = await asyncio.wait_for(client(ResendCodeRequest(phone, sent.phone_code_hash)), timeout=45)
+        except Exception as e:
+            logging.warning(f"[OTP] auto-switch of the code method failed: {e!r}")
+            break
+    return sent
+
+
+async def _request_code(client, phone: str):
+    sent = await asyncio.wait_for(client.send_code_request(phone), timeout=60)
+    return await _skip_undeliverable(client, phone, sent)
+
+
+_LOGIN_ERRORS = {
+    "PhoneNumberInvalidError": "The number is not valid. Bangladesh format: +8801712345678 (no 0 after 880).",
+    "PhoneNumberBannedError": "This number is banned by Telegram.",
+    "PhoneNumberFloodError": "Too many code requests for this number. Wait a few hours (up to 24h) or use QR Login.",
+    "PhoneNumberUnoccupiedError": "There is no Telegram account on this number.",
+    "ApiIdInvalidError": "API_ID / API_HASH are wrong — check the Variables.",
+    "ApiIdPublishedFloodError": "This API_ID is rate-limited by Telegram. Create a fresh API_ID at my.telegram.org.",
+    "SendCodeUnavailableError": "Telegram has no way to deliver a code to this number from this bot.",
+    "TimeoutError": "Telegram did not answer in time (network / IP problem). Try again.",
+}
+
+
+def _login_error_text(e: Exception) -> str:
+    name = type(e).__name__
+    hint = _LOGIN_ERRORS.get(name)
+    return (
+        (f"❌ <b>{html_escape(hint)}</b>\n\n" if hint else "")
+        + f"Details: <code>{html_escape(name)}: {html_escape(str(e))}</code>\n"
+        "Try again, or use <b>QR Login</b> / <b>Session String</b> (they work without a code)."
+    )
+
+
+# ── cleanup ──────────────────────────────────────────────────────────────────
 async def _cleanup_pending_login(ctx: ContextTypes.DEFAULT_TYPE, target_phone: str = None):
+    task = ctx.user_data.pop("login_task", None)
+    if task and not task.done():
+        task.cancel()
+    ctx.user_data.pop("login_typed", None)
     phones_to_clean = set()
     prev_phone = ctx.user_data.pop("phone", None)
     if prev_phone:
@@ -2048,40 +2227,13 @@ async def _cleanup_pending_login(ctx: ContextTypes.DEFAULT_TYPE, target_phone: s
             if prev_hash and ph == prev_phone:
                 try:
                     if old.is_connected():
-                        await asyncio.wait_for(
-                            old(CancelCodeRequest(ph, prev_hash)), timeout=5
-                        )
+                        await asyncio.wait_for(old(CancelCodeRequest(ph, prev_hash)), timeout=5)
                 except Exception:
                     pass
             try:
                 await old.disconnect()
             except Exception:
                 pass
-
-
-def _describe_sent_code(sent_code) -> tuple:
-    t = getattr(sent_code, "type", None)
-    tname = type(t).__name__ if t is not None else "Unknown"
-    if tname == "SentCodeTypeApp":
-        where = "Telegram app (chat “Telegram”)"
-    elif tname == "SentCodeTypeSms":
-        where = "SMS"
-    elif tname == "SentCodeTypeCall":
-        where = "Phone call"
-    elif tname in ("SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
-        where = "Missed / flash call"
-    elif tname == "SentCodeTypeEmailCode":
-        where = f"Email ({getattr(t, 'email_pattern', 'registered email')})"
-    elif tname == "SentCodeTypeFragmentSms":
-        where = "Fragment (anonymous number)"
-    elif tname in ("SentCodeTypeFirebaseAndroid", "SentCodeTypeFirebaseIos"):
-        where = "App verification (tap Resend)"
-    elif tname == "SentCodeTypeSetUpEmailRequired":
-        where = "Email setup required"
-    else:
-        where = tname
-    nt = getattr(sent_code, "next_type", None)
-    return where, (type(nt).__name__ if nt is not None else "")
 
 
 def _resend_btn_label(next_t: str) -> str:
@@ -2106,18 +2258,42 @@ def _otp_inline_kb(can_resend: bool = True, next_t: str = "SentCodeTypeSms"):
     ])
 
 
-_OTP_HINTS = {
-    "SentCodeTypeApp": "The code was sent to the <b>Telegram app</b> of that number (chat “Telegram”). "
-                       "If it is not there, wait for the timer and tap <b>Resend</b>.",
-    "SentCodeTypeSms": "An SMS was requested. Some countries / networks block SMS for third-party logins — "
-                       "if it never arrives, use <b>QR Login</b> or <b>Session String</b> below.",
-    "SentCodeTypeCall": "Telegram will <b>call</b> the number — answer and listen to the code.",
-    "SentCodeTypeFlashCall": "Telegram placed a <b>missed call</b>: the last digits of the calling number are the code.",
-    "SentCodeTypeMissedCall": "Telegram placed a <b>missed call</b>: the last digits of the calling number are the code.",
-    "SentCodeTypeFirebaseAndroid": "Telegram asked for app verification. Tap <b>Resend</b>, or use <b>QR Login</b>.",
-    "SentCodeTypeFirebaseIos": "Telegram asked for app verification. Tap <b>Resend</b>, or use <b>QR Login</b>.",
-    "SentCodeTypeSetUpEmailRequired": "Telegram wants an email set up first. Use <b>QR Login</b> or <b>Session String</b>.",
-}
+async def _auto_escalate(bot, chat_id: int, ctx, client, phone: str, sent):
+    """Nobody typed a code after Telegram's own resend timeout -> ask for the next
+    delivery method automatically (app -> SMS -> call), up to 2 times."""
+    try:
+        for _ in range(2):
+            wait = int(getattr(sent, "timeout", 0) or 60)
+            await asyncio.sleep(max(30, min(wait, 120)) + 5)
+            if pending_clients.get(phone) is not client or ctx.user_data.get("login_typed"):
+                return
+            if getattr(sent, "next_type", None) is None:
+                return
+            try:
+                sent = await asyncio.wait_for(
+                    client(ResendCodeRequest(phone, ctx.user_data.get("code_hash"))), timeout=45
+                )
+                sent = await _skip_undeliverable(client, phone, sent)
+            except Exception as e:
+                logging.info(f"[OTP] auto-escalation stopped: {e!r}")
+                return
+            ctx.user_data["code_hash"] = sent.phone_code_hash
+            ctx.user_data["code_timeout"] = getattr(sent, "timeout", 60) or 60
+            ctx.user_data["code_sent_at"] = time.monotonic()
+            nt = _tname(getattr(sent, "next_type", None)) if getattr(sent, "next_type", None) else ""
+            await bot.send_message(
+                chat_id,
+                card("resend", "🔁", "Next Method Requested", "no code typed yet",
+                     "I automatically asked Telegram for the next method.\n\n"
+                     + html_escape(_code_where(sent)).replace("\n", "\n")
+                     + "\n\nType the newest code like <code>1-2-3-4-5</code>."),
+                parse_mode="HTML",
+                reply_markup=_otp_inline_kb(can_resend=bool(nt), next_t=nt),
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.exception("[OTP] auto-escalation failed")
 
 
 async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2136,17 +2312,9 @@ async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return MAIN_MENU
 
-    digits_and_plus = re.sub(r"[^\d+]", "", text)
-    if digits_and_plus.startswith("00"):
-        phone = "+" + re.sub(r"\D", "", digits_and_plus[2:])
-    else:
-        phone = "+" + re.sub(r"\D", "", digits_and_plus)
-
-    if len(re.sub(r"\D", "", phone)) < 7:
-        await safe_send(
-            update.message.reply_text,
-            "⚠️ Send a valid number 👇\n<i>Format</i> : <code>+8801XXXXXXXXX</code>\n\nSend /cancel to abort.",
-        )
+    phone, perr = normalize_phone(text)
+    if perr:
+        await safe_send(update.message.reply_text, perr + "\n\nSend /cancel to abort.")
         return WAIT_PHONE
 
     ex = load_accounts().get(phone)
@@ -2164,54 +2332,94 @@ async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     await _cleanup_pending_login(ctx, phone)
     ctx.user_data["phone"] = phone
+    ctx.user_data["login_typed"] = False
+    wait_msg = await safe_send(update.message.reply_text, f"⏳ Requesting a code for <code>{html_escape(phone)}</code> ...")
     c = _new_client()
     try:
         await asyncio.wait_for(c.connect(), timeout=35)
         pending_clients[phone] = c
-        r = await asyncio.wait_for(c.send_code_request(phone), timeout=60)
-        ctx.user_data["code_hash"] = r.phone_code_hash
-        timeout_sec = getattr(r, "timeout", 60) or 60
-        ctx.user_data["code_timeout"] = timeout_sec
+        sent = await _request_code(c, phone)
+        ctx.user_data["code_hash"] = sent.phone_code_hash
+        ctx.user_data["code_timeout"] = getattr(sent, "timeout", 60) or 60
         ctx.user_data["code_sent_at"] = time.monotonic()
 
-        where, next_t = _describe_sent_code(r)
-        tname = type(getattr(r, "type", None)).__name__
-        logging.info(f"[OTP] {phone} -> type={tname}, next={next_t}, timeout={timeout_sec}")
-        hint = _OTP_HINTS.get(tname, "")
+        tname = _tname(getattr(sent, "type", None))
+        nt = _tname(sent.next_type) if getattr(sent, "next_type", None) else ""
+        logging.info(f"[OTP] {phone} -> type={tname}, next={nt}, timeout={getattr(sent, 'timeout', None)}")
+        ctx.user_data["login_task"] = asyncio.create_task(
+            _auto_escalate(ctx.bot, update.effective_chat.id, ctx, c, phone, sent)
+        )
         body = (
-            tree([("Delivery", html_escape(where)), ("Number", f"<code>{html_escape(phone)}</code>")])
-            + (f"\n💡 <i>{hint}</i>\n" if hint else "\n")
-            + "\nEnter the code below 👇\n"
-            "<i>Tip: write it with spaces, e.g. <code>1 2 3 4 5</code>, so Telegram does not expire it.</i>\n\n"
+            tree([("Number", f"<code>{html_escape(phone)}</code>")])
+            + "\n" + html_escape(_code_where(sent)) + "\n\n"
+            "Type the code with dashes so Telegram does not expire it: <code>1-2-3-4-5</code>\n"
+            "<i>Code not arriving? I automatically try the next method (SMS / call) after about a minute, "
+            "or tap Resend. QR Login needs no code at all.</i>\n\n"
             "Send /cancel to abort."
         )
         await safe_send(
             update.message.reply_text,
-            card("add_phone", "📨", "Code Sent", "check your Telegram", body),
-            reply_markup=_otp_inline_kb(can_resend=bool(next_t), next_t=next_t),
+            card("add_phone", "🔑", "Code Requested", "check your Telegram", body),
+            reply_markup=_otp_inline_kb(can_resend=bool(nt), next_t=nt),
         )
         return WAIT_CODE
-    except PhoneNumberInvalidError:
-        err = "❌ That phone number is not valid (<code>PHONE_NUMBER_INVALID</code>). Include the country code."
-    except PhoneNumberBannedError:
-        err = "🚫 This number is banned by Telegram (<code>PHONE_NUMBER_BANNED</code>)."
-    except SendCodeUnavailableError:
-        err = ("⚠️ Telegram will not send a code for this number from this server "
-               "(<code>SEND_CODE_UNAVAILABLE</code>).\nUse <b>QR Login</b> or <b>Session String</b> instead.")
     except FloodWaitError as e:
-        err = f"⏳ Too many attempts. Wait <b>{e.seconds}</b> seconds and try again."
+        err = (f"⏳ Telegram says wait <b>{e.seconds}</b> seconds ({e.seconds // 60} min) before asking "
+               "a code for this number. Do NOT retry until then.")
     except asyncio.TimeoutError:
-        err = "⏳ Telegram took too long to answer (timeout). Please try again in a moment."
+        err = _login_error_text(TimeoutError("timed out"))
     except Exception as e:
-        logging.exception(f"[OTP] send_code_request failed for {phone}")
-        err = f"❌ Error: <code>{html_escape(type(e).__name__)}: {html_escape(str(e))}</code>"
-    await safe_send(
-        update.message.reply_text,
-        err + "\n\n💡 <i>No code? Try <b>ADD ACCOUNT → QR Login</b> or <b>Session String</b>.</i>",
-        reply_markup=main_kb(),
-    )
+        logging.exception(f"[OTP] send_code failed for {phone}")
+        err = _login_error_text(e)
+    await safe_send(update.message.reply_text, err, reply_markup=main_kb())
     await _cleanup_pending_login(ctx, phone)
     return MAIN_MENU
+
+
+async def _do_resend(ctx: ContextTypes.DEFAULT_TYPE, reply):
+    """Shared by the Resend button and /resend. Returns the next conversation state."""
+    phone = ctx.user_data.get("phone")
+    code_hash = ctx.user_data.get("code_hash")
+    client = pending_clients.get(phone)
+    if not phone or not code_hash or not client:
+        await reply("❌ No login in progress. Start ADD ACCOUNT again.")
+        await _cleanup_pending_login(ctx, phone)
+        return MAIN_MENU
+    try:
+        if not client.is_connected():
+            await asyncio.wait_for(client.connect(), timeout=30)
+        sent = await asyncio.wait_for(client(ResendCodeRequest(phone, code_hash)), timeout=45)
+        sent = await _skip_undeliverable(client, phone, sent)
+    except FloodWaitError as e:
+        await reply(f"⏳ Wait {e.seconds} seconds before resending.", markup=_otp_inline_kb(can_resend=True))
+        return WAIT_CODE
+    except SendCodeUnavailableError:
+        await reply(
+            "❌ <b>Telegram has no more delivery methods left for this number.</b>\n"
+            "If a code already arrived in the Telegram app you can still type it, "
+            "or use <b>QR Login</b> / <b>Session String</b>.",
+            markup=_otp_inline_kb(can_resend=False),
+        )
+        return WAIT_CODE
+    except PhoneCodeExpiredError:
+        await reply("❌ The code expired. Start <b>ADD ACCOUNT</b> again.")
+        await _cleanup_pending_login(ctx, phone)
+        return MAIN_MENU
+    except Exception as e:
+        logging.exception(f"[OTP-RESEND] failed for {phone}")
+        await reply(f"❌ Resend failed: <code>{html_escape(type(e).__name__)}</code>",
+                    markup=_otp_inline_kb(can_resend=True))
+        return WAIT_CODE
+    ctx.user_data["code_hash"] = sent.phone_code_hash
+    ctx.user_data["code_timeout"] = getattr(sent, "timeout", 60) or 60
+    ctx.user_data["code_sent_at"] = time.monotonic()
+    nt = _tname(sent.next_type) if getattr(sent, "next_type", None) else ""
+    await reply(
+        card("resend", "🔁", "New Code Requested", "check again",
+             html_escape(_code_where(sent)) + "\n\nType it like <code>1-2-3-4-5</code>."),
+        markup=_otp_inline_kb(can_resend=bool(nt), next_t=nt),
+    )
+    return WAIT_CODE
 
 
 async def resend_otp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2219,65 +2427,22 @@ async def resend_otp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access_uid(q.from_user.id):
         await q.answer("⛔ Access required", show_alert=True)
         return WAIT_CODE
+    await q.answer("🔄 Requesting a new code...")
 
-    phone = ctx.user_data.get("phone")
-    code_hash = ctx.user_data.get("code_hash")
-    client = pending_clients.get(phone)
-    if not phone or not code_hash or not client:
-        await q.answer("❌ Session expired. Start ADD ACCOUNT again.", show_alert=True)
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+    async def reply(text, markup=None):
+        await safe_send(q.message.reply_text, text, reply_markup=markup or main_kb())
 
-    timeout = ctx.user_data.get("code_timeout", 60)
-    elapsed = time.monotonic() - ctx.user_data.get("code_sent_at", 0)
-    if elapsed < timeout:
-        await q.answer(f"⏳ Please wait {int(timeout - elapsed) + 1} more seconds, then tap again.", show_alert=True)
-        return WAIT_CODE
+    return await _do_resend(ctx, reply)
 
-    await q.answer("🔄 Resending code...")
-    try:
-        if not client.is_connected():
-            await asyncio.wait_for(client.connect(), timeout=30)
-        r = await asyncio.wait_for(client(ResendCodeRequest(phone, code_hash)), timeout=45)
-        ctx.user_data["code_hash"] = r.phone_code_hash
-        ctx.user_data["code_timeout"] = getattr(r, "timeout", 60) or 60
-        ctx.user_data["code_sent_at"] = time.monotonic()
-        where, next_t = _describe_sent_code(r)
-        tname = type(getattr(r, "type", None)).__name__
-        hint = _OTP_HINTS.get(tname, "")
-        await safe_send(
-            q.message.reply_text,
-            card("add_phone", "🔄", "Code Resent", "check again",
-                 tree([("Delivery", html_escape(where))])
-                 + (f"\n💡 <i>{hint}</i>\n" if hint else "\n")
-                 + "\nEnter the code below 👇"),
-            reply_markup=_otp_inline_kb(can_resend=bool(next_t), next_t=next_t),
-        )
-        return WAIT_CODE
-    except SendCodeUnavailableError:
-        await safe_send(
-            q.message.reply_text,
-            "⚠️ Telegram offers no more delivery methods for this number.\n"
-            "If a code already arrived in the Telegram app you can still enter it, "
-            "or use <b>QR Login</b> / <b>Session String</b>.",
-            reply_markup=_otp_inline_kb(can_resend=False),
-        )
-        return WAIT_CODE
-    except PhoneCodeExpiredError:
-        await safe_send(q.message.reply_text, "❌ The code expired. Start <b>ADD ACCOUNT</b> again.",
-                        reply_markup=main_kb())
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
-    except FloodWaitError as e:
-        await q.message.reply_text(f"⏳ Flood wait: try again in {e.seconds} seconds.",
-                                   reply_markup=_otp_inline_kb(can_resend=True))
-        return WAIT_CODE
-    except Exception as e:
-        logging.exception(f"[OTP-RESEND] failed for {phone}")
-        await safe_send(q.message.reply_text, f"❌ Resend failed: <code>{html_escape(type(e).__name__)}</code>",
-                        reply_markup=main_kb())
-        await _cleanup_pending_login(ctx, phone)
-        return MAIN_MENU
+
+async def resend_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not has_access(update):
+        return ConversationHandler.END
+
+    async def reply(text, markup=None):
+        await safe_send(update.message.reply_text, text, reply_markup=markup or main_kb())
+
+    return await _do_resend(ctx, reply)
 
 
 async def cancel_otp_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2307,9 +2472,11 @@ async def got_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return MAIN_MENU
 
     code = re.sub(r"\D", "", text)
-    if not code:
-        await safe_send(update.message.reply_text, "⚠️ Send the numeric code only (e.g. <code>1 2 3 4 5</code>).")
+    if len(code) < 5:
+        await safe_send(update.message.reply_text,
+                        "❌ Could not find a valid code. Send it like <code>1-2-3-4-5</code>.")
         return WAIT_CODE
+    ctx.user_data["login_typed"] = True          # the user has a code -> stop the automatic resend
 
     try:
         if not client.is_connected():
@@ -2430,19 +2597,45 @@ async def export_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access_uid(uid):
         await q.answer("⛔ Access required", show_alert=True)
         return
+    await q.answer("📤 Preparing file...")
+    ok, _ = await _send_export(q.message.reply_document, uid)
+    if not ok:
+        await q.answer("Nothing to export yet.", show_alert=True)
+
+
+async def _send_export(send_doc, uid: int):
     accs = {p: {"name": i.get("name", p), "session": i.get("session", "")}
             for p, i in manageable_accounts(uid).items()}
     if not accs:
-        await q.answer("Nothing to export yet.", show_alert=True)
-        return
-    await q.answer("📤 Preparing file...")
+        return False, 0
     data = json.dumps(accs, indent=2, ensure_ascii=False).encode("utf-8")
-    fname = f"ba-vc-joiner-accounts-{len(accs)}-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
-    await q.message.reply_document(
+    fname = f"fs-vc-joiner-accounts-{len(accs)}-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+    await send_doc(
         document=io.BytesIO(data), filename=fname,
         caption=f"📤 Exported {len(accs)} accounts.\n⚠️ Contains session strings — keep it private.",
         reply_markup=main_kb(uid),
     )
+    return True, len(accs)
+
+
+async def export_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """BOT EXPORT button (admin keyboard)."""
+    ok, _ = await _send_export(update.message.reply_document, update.effective_user.id)
+    if not ok:
+        await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
+    return MAIN_MENU
+
+
+async def import_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """BOT IMPORT button (admin keyboard)."""
+    ctx.user_data.pop("await", None)
+    await safe_send(
+        update.message.reply_text,
+        card("add_import", "📥", "Bot Import", "restore accounts from a file",
+             "Send the exported <code>.json</code> file here 👇\n"
+             "<i>(the file you get from BOT EXPORT)</i>\n\nSend /cancel to abort."),
+    )
+    return WAIT_IMPORT
 
 
 async def got_import_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3342,7 +3535,7 @@ def dash_text(uid: int) -> str:
         f"{'idle' if not in_call else str(len(in_call)) + ' in call'}"
     )
     return (
-        card("dashboard", "🛰️", "BA VC JOINER", "Command Center", tree(rows))
+        card("dashboard", "🛰️", "FS VC JOINER", "Command Center", tree(rows))
         + f"\n<pre>{pre}</pre>\n"
         f"24h  {_spark(buckets)}\n\n"
         f"▲ <b>{len(inc)}</b> incident(s) in 24h · auto-handled\n"
@@ -4259,6 +4452,19 @@ def panel_kb() -> InlineKeyboardMarkup:
          ib("live_sessions", "Live Sessions", "ap:live", style="primary")],
         [ib("admins", "Admins", "ap:admins", style="primary"),
          ib("activity", "Activity", "ap:act", style="primary")],
+        [ib("quick_key", "Quick Key 7d", "ap:qk:7", style="success"),
+         ib("quick_key", "30d", "ap:qk:30", style="success"),
+         ib("quick_key", "Lifetime", "ap:qk:0", style="success")],
+        [ib("user_accounts", "User Accounts", "ap:uacc:0", style="primary"),
+         ib("top_users", "Top Users", "ap:top", style="primary")],
+        [ib("health", "Pool Health", "ap:pool", style="primary"),
+         ib("server_info", "Server Info", "ap:srv", style="primary")],
+        [ib("bot_export", "Export Accounts", "ap:exp", style="primary"),
+         ib("bot_import", "Import Accounts", "add:import", style="primary")],
+        [ib("approve_all", f"Approve All ({pend})", "ap:apall", style="success"),
+         ib("users_csv", "Users CSV", "ap:csv", style="primary")],
+        [ib("free_mem", "Free Memory", "ap:free", style="primary"),
+         ib("clear_inc", "Clear Incidents", "ap:clri", style="primary")],
         [ib("emoji_mgr", "Emoji Manager", "ap:em", style="success")],
         [ib("backup", "Backup", "ap:backup", style="primary"),
          ib("cleanup", "Cleanup", "ap:clean", style="primary")],
@@ -4984,6 +5190,244 @@ async def em_handle_input(msg, ctx, aw, user_id: int):
         await msg.reply_text("🔄 Keyboard updated", reply_markup=main_kb(user_id))
 
 
+# ── Extra admin tools ─────────────────────────────────────────────────────────
+async def _ap_quick_key(q, ctx, a):
+    days = int(a[0]) if a else 30
+    code = create_key(days, 1, q.from_user.id, "quick key")
+    log_event(f"🔑 quick key ({fmt_days(days)}) generated", q.from_user.id)
+    await q.message.reply_text(
+        f"✅ <b>QUICK KEY</b>\n\n<code>{code}</code>\n\n"
+        f"🔓 Shared access : {fmt_days(days)}  •  👥 Uses : 1\n<i>Tap the key to copy it.</i>",
+        parse_mode="HTML",
+    )
+    return "✅ Key generated"
+
+
+async def _ap_export_accounts(q, ctx, a):
+    ok, _ = await _send_export(q.message.reply_document, q.from_user.id)
+    return "📤 Sent" if ok else "Nothing to export yet"
+
+
+def _owner_counts() -> dict:
+    """user id -> number of personal accounts."""
+    out = {}
+    for ph, info in load_accounts().items():
+        if is_pool_acc(info):
+            continue
+        out[info.get("owner")] = out.get(info.get("owner"), 0) + 1
+    return out
+
+
+async def _ap_user_accounts(q, ctx, a):
+    page = int(a[0]) if a else 0
+    counts = sorted(_owner_counts().items(), key=lambda kv: -kv[1])
+    if not counts:
+        await _ap_edit(
+            q, card("all_account", "🗄️", "User Accounts", "personal accounts", "No user has added an account yet."),
+            InlineKeyboardMarkup([_back_row()]),
+        )
+        return
+    chunk, page, pages = _paginate(counts, page)
+    rows = []
+    for uid, n in chunk:
+        u = get_user(uid) or {}
+        rows.append([Btn(f"{(u.get('name') or str(uid))[:18]} · {n} acc", callback_data=f"ap:ua:{uid}")])
+    rows.append(_pager_row("ap:uacc", page, pages))
+    rows.append(_back_row())
+    await _ap_edit(
+        q,
+        card("all_account", "🗄️", "User Accounts", "personal accounts",
+             tree([("Users with accounts", str(len(counts))),
+                   ("Total accounts", str(sum(n for _, n in counts)))]) + "\nTap a user 👇"),
+        InlineKeyboardMarkup(rows),
+    )
+
+
+async def _ap_user_accounts_view(q, ctx, a):
+    uid = int(a[0])
+    accs = user_accounts(uid)
+    u = get_user(uid) or {}
+    lines = [f"<b>#{i}</b> {html_escape(info.get('name', ph))}\n     📱 <code>{html_escape(ph)}</code>"
+             f"{' 🟢' if ph in live_state else ''}"
+             for i, (ph, info) in enumerate(accs.items(), 1)]
+    await _ap_edit(
+        q,
+        card("all_account", "🗄️", "User Accounts", user_tag(uid, u),
+             tree([("Accounts", str(len(accs)))]) + "\n" + ("\n".join(lines[:30]) or "<i>None</i>")),
+        InlineKeyboardMarkup([
+            [ib("delete", "Remove All Of Them", f"ap:uad:{uid}", style="danger")],
+            [ib("profile", "Profile", f"ap:u:{uid}", style="primary")],
+            _back_row("ap:uacc:0"),
+        ]),
+    )
+
+
+async def _ap_user_accounts_del(q, ctx, a):
+    uid = int(a[0])
+    await _ap_edit(
+        q, f"⚠️ <b>CONFIRM</b>\n\nRemove every account of {user_tag(uid)}?",
+        InlineKeyboardMarkup([[
+            ib("confirm", "Yes, Remove", f"ap:uady:{uid}", style="danger"),
+            ib("cancel", "Cancel", f"ap:ua:{uid}", style="success"),
+        ]]),
+    )
+
+
+async def _ap_user_accounts_del_yes(q, ctx, a):
+    uid = int(a[0])
+    accs = load_accounts()
+    gone = list(user_accounts(uid))
+    for ph in gone:
+        await _purge_account_runtime(ph)
+        accs.pop(ph, None)
+    save_accounts(accs)
+    log_event(f"🗑️ removed {len(gone)} accounts of {uid}", q.from_user.id)
+    await _ap_user_accounts(q, ctx, ["0"])
+    return f"🗑️ Removed {len(gone)}"
+
+
+async def _ap_approve_all(q, ctx, a):
+    pending = [ui for ui, _, st in _users_filtered("pending")]
+    if not pending:
+        return "No pending requests"
+    for ui in pending:
+        await approve_user(ctx.bot, ui, q.from_user.id)
+    await _ap_edit(q, panel_text(), panel_kb())
+    return f"✅ Approved {len(pending)}"
+
+
+async def _ap_pool_health(q, ctx, a):
+    await _ap_edit(q, card("health", "💚", "Pool Health", "checking", "⏳ Checking every shared account..."), None)
+    text = await _health_run(q.from_user.id, q)
+    dead = [p for p in pool_accounts() if p in HEALTH_CACHE and not HEALTH_CACHE[p]["ok"]]
+    rows = []
+    if dead:
+        rows.append([ib("delete", f"Remove {len(dead)} Dead", "ap:pooldead", style="danger")])
+    rows.append([ib("refresh", "Re-check", "ap:pool", style="success")])
+    rows.append(_back_row())
+    await _ap_edit(q, text, InlineKeyboardMarkup(rows))
+
+
+async def _ap_pool_dead(q, ctx, a):
+    accs = load_accounts()
+    gone = [p for p in list(pool_accounts()) if p in HEALTH_CACHE and not HEALTH_CACHE[p]["ok"]]
+    for p in gone:
+        await _purge_account_runtime(p)
+        accs.pop(p, None)
+        HEALTH_CACHE.pop(p, None)
+    save_accounts(accs)
+    log_event(f"🗑️ removed {len(gone)} dead pool accounts", q.from_user.id)
+    await _ap_edit(q, panel_text(), panel_kb())
+    return f"🗑️ Removed {len(gone)}"
+
+
+async def _ap_top_users(q, ctx, a):
+    rows = []
+    for uid, u in USERS.items():
+        try:
+            ui = int(uid)
+        except ValueError:
+            continue
+        if is_admin_user(ui):
+            continue
+        st = u.get("stats", {})
+        score = st.get("live_joins", 0) + st.get("ch_joins", 0) + st.get("reacts", 0)
+        if score:
+            rows.append((score, ui, u, st))
+    rows.sort(key=lambda r: -r[0])
+    if not rows:
+        body = "<i>No activity yet.</i>"
+    else:
+        medals = ["🥇", "🥈", "🥉"]
+        body = "\n".join(
+            f"{medals[i] if i < 3 else f'{i + 1}.'} {user_tag(ui, u)} — "
+            f"🎧 {st.get('live_joins', 0)} · 🚀 {st.get('ch_joins', 0)} · ✨ {st.get('reacts', 0)}"
+            for i, (_, ui, u, st) in enumerate(rows[:10])
+        )
+    await _ap_edit(q, card("stats", "📊", "Top Users", "most active", body), InlineKeyboardMarkup([_back_row()]))
+
+
+async def _ap_users_csv(q, ctx, a):
+    import csv
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "name", "username", "status", "plan", "shared_until", "own_accounts",
+                "live_joins", "ch_joins", "reacts", "first_seen", "last_seen"])
+    for uid, u in USERS.items():
+        try:
+            ui = int(uid)
+        except ValueError:
+            continue
+        st = u.get("stats", {})
+        w.writerow([ui, u.get("name", ""), u.get("username", ""), "admin" if is_admin_user(ui) else _user_status(u),
+                    plan_name(ui), shared_left(u), len(user_accounts(ui)),
+                    st.get("live_joins", 0), st.get("ch_joins", 0), st.get("reacts", 0),
+                    fmt_ts(u.get("first_seen")), fmt_ts(u.get("last_seen"))])
+    data = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+    await q.message.reply_document(
+        document=data, filename=f"fs-vc-joiner-users-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.csv",
+        caption=f"🧾 {len(USERS)} users",
+    )
+    return "🧾 Sent"
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    try:
+        for root, _, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+async def _ap_server(q, ctx, a):
+    import platform
+    size = _dir_size(DATA_DIR)
+    await _ap_edit(
+        q,
+        card("stats", "🖥️", "Server Info", "runtime status",
+             tree([
+                 ("Uptime", _ago_uptime()),
+                 ("Python", platform.python_version()),
+                 ("Accounts", f"{len(load_accounts())} (pool {len(pool_accounts())})"),
+                 ("Connected clients", str(len(active_clients))),
+                 ("Live sessions", f"{len(live_sessions)} · {len(live_state)} in call"),
+                 ("Incidents (24h)", str(len(INCIDENTS))),
+                 ("Premium emoji", _on(PREMIUM_ENABLED)),
+                 ("Data folder", f"<code>{html_escape(DATA_DIR)}</code> · {size / 1024:.1f} KB"),
+                 ("Owners", str(len(OWNER_IDS))),
+             ])),
+        InlineKeyboardMarkup([[ib("refresh", "Refresh", "ap:srv", style="success")], _back_row()]),
+    )
+
+
+async def _ap_free_memory(q, ctx, a):
+    n = 0
+    for ph, c in list(active_clients.items()):
+        if ph in live_state:
+            continue
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+        active_clients.pop(ph, None)
+        n += 1
+    log_event(f"🧹 disconnected {n} idle clients", q.from_user.id)
+    return f"🧹 Disconnected {n} idle clients"
+
+
+async def _ap_clear_incidents(q, ctx, a):
+    n = len(INCIDENTS)
+    INCIDENTS.clear()
+    HEALTH_CACHE.clear()
+    return f"🗑️ Cleared {n} incidents"
+
+
 # ── Settings ──────────────────────────────────────────────────────────────────
 def settings_text() -> str:
     s = SETTINGS
@@ -5292,7 +5736,7 @@ async def _ap_backup(q, ctx, a):
     buf.seek(0)
     await q.message.reply_document(
         document=buf,
-        filename=f"ba-vc-joiner-backup-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.zip",
+        filename=f"fs-vc-joiner-backup-{datetime.now(BD_TZ).strftime('%Y%m%d-%H%M')}.zip",
         caption="💾 Full backup (accounts, users, keys, settings).\n⚠️ Contains session strings — keep it private.",
     )
     return "💾 Backup sent"
@@ -5331,6 +5775,10 @@ AP_ROUTES = {
     "setm": _ap_set_maint, "setc": _ap_set_contact,
     "ml": _ap_max_acc, "mls": _ap_max_acc_set, "mlc": _ap_max_acc_custom,
     "sh": _ap_shared_grant, "shx": _ap_shared_revoke,
+    "qk": _ap_quick_key, "exp": _ap_export_accounts, "uacc": _ap_user_accounts, "ua": _ap_user_accounts_view,
+    "uad": _ap_user_accounts_del, "uady": _ap_user_accounts_del_yes, "apall": _ap_approve_all,
+    "pool": _ap_pool_health, "pooldead": _ap_pool_dead, "top": _ap_top_users, "csv": _ap_users_csv,
+    "srv": _ap_server, "free": _ap_free_memory, "clri": _ap_clear_incidents,
     "dl": _ap_default_limit, "dls": _ap_default_limit_set, "dlc": _ap_default_limit_custom,
     "bc": _ap_bc, "bca": _ap_bc_aud, "bcgo": _ap_bc_go, "bcx": _ap_bc_cancel,
     "stats": _ap_stats, "act": _ap_activity, "live": _ap_live, "liveleave": _ap_live_leave,
@@ -5588,7 +6036,7 @@ async def cmd_unblock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ─── HEALTH CHECK SERVER (Railway) ──────────────────────────────
 async def health_handler(request):
-    return web.Response(text="✅ BA VC JOINER Bot is alive!", status=200)
+    return web.Response(text="✅ FS VC JOINER Bot is alive!", status=200)
 
 
 async def start_health_server():
@@ -5628,6 +6076,7 @@ async def main():
             MAIN_MENU:     [MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler)],
             WAIT_PHONE:    [MessageHandler(filters.TEXT & ~filters.COMMAND, got_phone)],
             WAIT_CODE:     [
+                CommandHandler("resend", resend_cmd),
                 CallbackQueryHandler(resend_otp_cb, pattern=r"^resend_otp$"),
                 CallbackQueryHandler(cancel_otp_cb, pattern=r"^cancel_otp$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_code),
@@ -5684,17 +6133,18 @@ async def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale_handler))
     app.add_error_handler(on_error)
 
-    print("🤖 BA VC JOINER Bot starting...")
+    print("🤖 FS VC JOINER Bot starting...")
     async with app:
         await app.initialize()
         await app.bot.delete_webhook(drop_pending_updates=True)
         await asyncio.sleep(1)
         await app.start()
+        await load_owner_names(app.bot)
         await app.updater.start_polling(
             drop_pending_updates=True,
             allowed_updates=Update.ALL_TYPES,
         )
-        print("✅ BA VC JOINER Bot is running!")
+        print("✅ FS VC JOINER Bot is running!")
         try:
             await asyncio.Event().wait()
         finally:
