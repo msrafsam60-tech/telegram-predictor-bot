@@ -149,9 +149,6 @@ SETTINGS_FILE      = dpath("settings.json")
 ACTIVITY_FILE      = dpath("activity.json")
 PORT               = _env_int("PORT", 8080)
 KEEPALIVE_INTERVAL = float(_env("KEEPALIVE_INTERVAL", "4") or 4)
-# How often EVERY saved account (not just ones in a live call) is pinged and
-# reconnected automatically if it dropped. Lower = faster recovery, more Telegram calls.
-SUPERVISOR_INTERVAL = float(_env("SUPERVISOR_INTERVAL", "25") or 25)
 
 BD_TZ = timezone(timedelta(hours=6))
 
@@ -1707,7 +1704,7 @@ async def get_client(phone: str, session_str: str) -> TelegramClient:
 
     try:
         c = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-        await c.connect()
+        await asyncio.wait_for(c.connect(), timeout=25)
     except (AuthKeyUnregisteredError, AuthKeyInvalidError):
         raise RuntimeError(
             f"{phone}: Session expired / logged out — "
@@ -2576,22 +2573,12 @@ async def show_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     lines = []
     for i, (ph, info) in enumerate(accs.items(), 1):
-        if ph in live_state:
-            icon, status = "🟢", "in call"
-        elif ph in HEALTH_CACHE and not HEALTH_CACHE[ph]["ok"]:
-            icon, status = "🔴", "dead session"
-        elif ph in active_clients:
-            icon, status = "🔵", "connected"
-        else:
-            icon, status = "⚪", "idle"
-        lines.append(f"{icon} <b>#{i}</b> {html_escape(info.get('name', ph))} — <i>{status}</i>\n"
+        status = " 🟢 <i>(in call)</i>" if ph in live_state else ""
+        lines.append(f"<b>#{i}</b> {html_escape(info.get('name', ph))}{status}\n"
                      f"     📱 <code>{html_escape(ph)}</code>")
-    body = tree([("Total", str(len(accs))),
-                ("Connected", str(sum(1 for p in accs if p in active_clients))),
-                ("In call", str(sum(1 for p in accs if p in live_state)))]) + "\n" + "\n".join(lines[:40])
+    body = tree([("Total", str(len(accs)))]) + "\n" + "\n".join(lines[:40])
     if len(lines) > 40:
         body += f"\n… and {len(lines) - 40} more"
-    body += "\n\n🟢 in call · 🔵 connected · ⚪ idle · 🔴 dead session"
     buttons = [[ib("remove", f"Remove {ph}", f"remove:{ph}", style="danger")] for ph in list(accs)[:20]]
     buttons.append([ib("export", "Export", "acc:export", style="primary"),
                     ib("remove", "Remove All", "remove_all", style="danger")])
@@ -2824,6 +2811,7 @@ async def cancel_remove_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def live_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     ctx.user_data.pop("await", None)
+    _cancel_live_prep(ctx)
     if not accounts_for(uid):
         await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
@@ -2845,7 +2833,65 @@ async def live_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return WAIT_LINK
 
 
+# ─── SPEED ENGINE (parallel joins) ────────────────────────────────────────────
+JOIN_CONCURRENCY = max(1, _env_int("JOIN_CONCURRENCY", 12))     # accounts handled at the same time
+LIVE_CHECK_TIMEOUT = 12                                         # seconds to look for the live call
+_me_cache: dict = {}
+
+
+def _swallow(task):
+    """Never leave an un-retrieved exception on a background task."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _get_me(phone: str, client):
+    me = _me_cache.get(phone)
+    if me is None:
+        me = await asyncio.wait_for(client.get_me(), timeout=15)
+        _me_cache[phone] = me
+    return me
+
+
+async def _prep_account(phone: str, info: dict, link: str):
+    """Connect the account and make it enter the target chat. Returns (client, entity)."""
+    client = await asyncio.wait_for(get_client(phone, info["session"]), timeout=25)
+    entity = await asyncio.wait_for(_resolve_and_join(client, link), timeout=25)
+    if entity is None:
+        raise ValueError("invalid link or no access")
+    return client, entity
+
+
+async def _find_call(client, entity):
+    """The active group call of a chat, or None."""
+    try:
+        if isinstance(entity, Channel):
+            full = await asyncio.wait_for(client(GetFullChannelRequest(entity)), timeout=10)
+        else:
+            full = await asyncio.wait_for(client(GetFullChatRequest(entity.id)), timeout=10)
+        return getattr(full.full_chat, "call", None)
+    except Exception:
+        try:
+            full = await asyncio.wait_for(client(GetFullChatRequest(entity.id)), timeout=10)
+            return getattr(full.full_chat, "call", None)
+        except Exception:
+            return None
+
+
+def _cancel_live_prep(ctx):
+    tasks = ctx.user_data.pop("live_prep", None) or {}
+    for t in tasks.values():
+        if not t.done():
+            t.cancel()
+
+
+def _fmt_secs(s: float) -> str:
+    return f"{s:.1f}s"
+
+
 async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Fast target check: every account is prepared in parallel and the first account that
+    reaches the chat tells us whether a live is running (usually 2-5 seconds)."""
     if not has_access(update):
         return ConversationHandler.END
     uid = update.effective_user.id
@@ -2853,47 +2899,79 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_menu_button(link):
         return await menu_handler(update, ctx)
 
+    t0 = time.monotonic()
     ctx.user_data["live_link"] = link
+    _cancel_live_prep(ctx)
     accs = accounts_for(uid)
     if not accs:
         await safe_send(update.message.reply_text, _no_accounts_msg(), reply_markup=main_kb())
         return MAIN_MENU
 
-    status_msg = await update.message.reply_text("⏳ Checking the target and joining...")
-    joined_phones = []
-    resolved_entities = {}
+    status_msg = await update.message.reply_text("⏳ Checking the target...")
+    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+
+    async def prep(phone):
+        async with sem:
+            return await _prep_account(phone, accs[phone], link)
+
+    tasks = {p: asyncio.create_task(prep(p)) for p in accs}
+    for t in tasks.values():
+        t.add_done_callback(_swallow)
+    ctx.user_data["live_prep"] = tasks
+    inv = {t: p for p, t in tasks.items()}
+
     errors = []
-
-    for phone, info in accs.items():
-        try:
-            client = await get_client(phone, info["session"])
-            entity = await _resolve_and_join(client, link)
-            if entity is None:
-                errors.append(f"{phone}: invalid link or no access")
-                continue
-            joined_phones.append(phone)
-            resolved_entities[phone] = entity
-        except FloodWaitError as e:
-            errors.append(f"{phone}: FloodWait {e.seconds}s")
-            _incident("flood", phone, f"FloodWait {e.seconds}s")
-        except Exception as e:
-            errors.append(f"{phone}: {type(e).__name__}: {e}")
-
-    if not joined_phones:
-        detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 5)) or "• Unknown error"
-        await safe_send(
-            status_msg.edit_text,
-            card("shield", "🛡️", "Join Failed", "no account could enter the target",
-                 f"🔎 <b>Reason</b>\n{detail}"),
+    call = None
+    pending = set(tasks.values())
+    ok_count = 0
+    no_live = False
+    deadline = t0 + LIVE_CHECK_TIMEOUT
+    while pending and call is None and not no_live and time.monotonic() < deadline:
+        done, pending = await asyncio.wait(
+            pending, timeout=max(0.1, deadline - time.monotonic()), return_when=asyncio.FIRST_COMPLETED
         )
+        for t in done:
+            phone = inv[t]
+            try:
+                client, entity = t.result()
+            except FloodWaitError as e:
+                errors.append(f"{phone}: FloodWait {e.seconds}s")
+                _incident("flood", phone, f"FloodWait {e.seconds}s")
+                continue
+            except Exception as e:
+                errors.append(f"{phone}: {type(e).__name__}: {e}")
+                continue
+            ok_count += 1
+            if call is None and not no_live:
+                call = await _find_call(client, entity)
+                if call is None:
+                    no_live = True
+
+    if call is None:
+        _cancel_live_prep(ctx)
+        if no_live:
+            await safe_send(
+                status_msg.edit_text,
+                card("shield", "🛡️", "No Active Live", "nothing to join",
+                     "No live / voice chat is running in that chat.\nStart the live first, then send the link again."
+                     + (f"\n\n⚡ Checked in <b>{_fmt_secs(time.monotonic() - t0)}</b>")),
+            )
+        else:
+            detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 5)) or "• Unknown error"
+            await safe_send(
+                status_msg.edit_text,
+                card("shield", "🛡️", "Join Failed", "no account could enter the target",
+                     f"🔎 <b>Reason</b>\n{detail}"),
+            )
         return MAIN_MENU
 
     chat_now = update.effective_chat.id
-    eligible = [p for p in joined_phones if _phone_free(p, chat_now)]
+    eligible = [p for p in accs if _phone_free(p, chat_now)]
     lim = user_limit(uid)
     if lim:
         eligible = eligible[:lim]
     if not eligible:
+        _cancel_live_prep(ctx)
         await safe_send(
             status_msg.edit_text,
             card("shield", "🛡️", "Accounts Busy", "all accounts are in another live",
@@ -2901,14 +2979,16 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return MAIN_MENU
 
+    check_secs = time.monotonic() - t0
     ctx.user_data["live_group_phones"] = eligible
-    ctx.user_data["live_entities"] = resolved_entities
+    ctx.user_data["live_call"] = call
+    ctx.user_data["live_check_secs"] = check_secs
 
     await safe_send(
         status_msg.edit_text,
-        card("ok", "✅", "Target Ready", "choose how many accounts",
-             tree([("Entered target", f"{len(joined_phones)} accounts"),
-                   ("Available for VC", str(len(eligible)))])
+        card("ok", "✅", "Live Found", "target checked",
+             tree([("Check speed", f"⚡ {_fmt_secs(check_secs)}"),
+                   ("Accounts ready", str(len(eligible)))])
              + f"\nHow many accounts should join the voice chat? <b>(1-{len(eligible)})</b>\n\n"
                "Send /cancel to abort."),
     )
@@ -2938,10 +3018,12 @@ async def got_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return await _do_join(update, ctx)
 
 
-def _join_progress(title: str, done: int, total: int) -> str:
+def _join_progress(title: str, done: int, total: int, started: float = None) -> str:
     bar, pct = _progress_bar(done, total)
-    return card("bolt", "⏳", title, "please wait",
-                tree([("Joined", f"{done} / {total}")]) + f"\n{bar} {pct}%")
+    rows = [("Joined", f"{done} / {total}")]
+    if started is not None:
+        rows.append(("Time", f"⚡ {_fmt_secs(time.monotonic() - started)}"))
+    return card("bolt", "⏳", title, "please wait", tree(rows) + f"\n{bar} {pct}%")
 
 
 async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2949,89 +3031,103 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     link = ctx.user_data["live_link"]
     count = ctx.user_data["join_count"]
     accs = load_accounts()
-    group_phones = ctx.user_data.get("live_group_phones") or list(accounts_for(uid).keys())
-    entities_map = ctx.user_data.get("live_entities") or {}
-    phones = group_phones[:count]
+    candidates = list(ctx.user_data.get("live_group_phones") or accounts_for(uid).keys())
+    prep_tasks = ctx.user_data.pop("live_prep", None) or {}
+    call = ctx.user_data.get("live_call")
+    check_secs = ctx.user_data.get("live_check_secs")
     chat_id = update.effective_chat.id
+    t0 = time.monotonic()
 
-    msg = await safe_send(update.message.reply_text, _join_progress("Joining Live VC", 0, count))
+    msg = await safe_send(update.message.reply_text, _join_progress("Joining Live VC", 0, count, t0))
 
-    joined = []
-    calls_map = {}
-    errors = []
+    joined: list = []
+    calls_map: dict = {}
+    errors: list = []
+    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+    last_edit = [0.0]
 
-    for phone in phones:
+    async def progress():
+        now = time.monotonic()
+        if now - last_edit[0] < 1.2:
+            return
+        last_edit[0] = now
+        try:
+            await safe_send(msg.edit_text, _join_progress("Joining Live VC", len(joined), count, t0))
+        except Exception:
+            pass
+
+    async def join_one(phone: str) -> bool:
         info = accs.get(phone)
         if not info:
-            continue
-        try:
-            client = await get_client(phone, info["session"])
-            entity = entities_map.get(phone) or await _resolve_and_join(client, link)
-            if entity is None:
-                errors.append(f"{phone}: could not resolve the link")
-                continue
-
-            call = None
+            return False
+        async with sem:
             try:
-                if isinstance(entity, Channel):
-                    full = await client(GetFullChannelRequest(entity))
+                task = prep_tasks.get(phone)
+                if task is not None:
+                    client, entity = await asyncio.wait_for(asyncio.shield(task), timeout=40)
                 else:
-                    full = await client(GetFullChatRequest(entity.id))
-                call = getattr(full.full_chat, "call", None)
-            except Exception:
-                try:
-                    full = await client(GetFullChatRequest(entity.id))
-                    call = getattr(full.full_chat, "call", None)
-                except Exception:
-                    call = None
+                    client, entity = await _prep_account(phone, info, link)
 
-            if call is None:
-                errors.append("No active live / voice chat found — start the live first")
-                continue
+                my_call = call
+                if my_call is None:
+                    my_call = await _find_call(client, entity)
+                if my_call is None:
+                    errors.append("No active live / voice chat found — start the live first")
+                    return False
 
-            me = await client.get_me()
-            engine = await _get_engine(phone, client)
-            vchat = get_peer_id(entity)
-            await _engine_join(phone, engine, vchat, call, me, client)
+                me, engine = await asyncio.gather(_get_me(phone, client), _get_engine(phone, client))
+                vchat = get_peer_id(entity)
+                await _engine_join(phone, engine, vchat, my_call, me, client)
 
-            handler = _make_remute_handler(client, call, me.id, phone)
-            client.add_event_handler(handler, events.Raw(UpdateGroupCallParticipants))
-            live_handlers.setdefault(phone, []).append(handler)
+                handler = _make_remute_handler(client, my_call, me.id, phone)
+                client.add_event_handler(handler, events.Raw(UpdateGroupCallParticipants))
+                live_handlers.setdefault(phone, []).append(handler)
 
-            state = {
-                "engine": engine,
-                "chat_id": vchat,
-                "call": call,
-                "client": client,
-                "me": me,
-                "owner_chat": chat_id,
-                "since": time.time(),
-                "rejoins": 0,
-                "name": info.get("name", phone),
-            }
-            live_state[phone] = state
-            _start_watchdog(phone, state)
-            calls_map[phone] = call
-            joined.append(phone)
-            logging.info(f"[{phone}] joined live via UDP engine")
+                state = {
+                    "engine": engine,
+                    "chat_id": vchat,
+                    "call": my_call,
+                    "client": client,
+                    "me": me,
+                    "owner_chat": chat_id,
+                    "since": time.time(),
+                    "rejoins": 0,
+                    "name": info.get("name", phone),
+                }
+                live_state[phone] = state
+                _start_watchdog(phone, state)
+                calls_map[phone] = my_call
+                joined.append(phone)
+                logging.info(f"[{phone}] joined live via UDP engine")
+                await progress()
+                return True
+            except FloodWaitError as e:
+                errors.append(f"{phone}: FloodWait {e.seconds}s")
+                _incident("flood", phone, f"FloodWait {e.seconds}s")
+            except NoActiveGroupCall:
+                errors.append(f"{phone}: no active live call found")
+            except MTProtoClientNotConnected:
+                _drop_engine(phone)
+                await _drop_client(phone)
+                errors.append(f"{phone}: connection dropped — try Join Live again")
+            except Exception as e:
+                logging.exception(f"[{phone}] Live join failed")
+                _incident("join_fail", phone, f"{type(e).__name__}")
+                errors.append(f"{phone}: {type(e).__name__}: {e}")
+            return False
 
-            if len(joined) < count:
-                try:
-                    await safe_send(msg.edit_text, _join_progress("Joining Live VC", len(joined), count))
-                except Exception:
-                    pass
+    # waves: if some accounts fail, the next candidates fill the gap until `count` are in
+    queue = list(candidates)
+    while len(joined) < count and queue:
+        need = count - len(joined)
+        wave, queue = queue[:need], queue[need:]
+        await asyncio.gather(*(join_one(p) for p in wave))
 
-        except NoActiveGroupCall:
-            errors.append(f"{phone}: no active live call found")
-        except MTProtoClientNotConnected:
-            _drop_engine(phone)
-            await _drop_client(phone)
-            errors.append(f"{phone}: connection dropped — try Join Live again")
-        except Exception as e:
-            logging.exception(f"[{phone}] Live join failed")
-            _incident("join_fail", phone, f"{type(e).__name__}")
-            errors.append(f"{phone}: {type(e).__name__}: {e}")
+    for p, t in prep_tasks.items():        # accounts that were not needed
+        if p not in joined and not t.done():
+            t.cancel()
 
+    total_secs = time.monotonic() - t0 + (check_secs or 0)
     if not joined:
         detail = "\n".join(f"• {html_escape(x)}" for x in _fmt_errors(errors, 10)) or "• Unknown reason"
         await safe_send(
@@ -3043,17 +3139,19 @@ async def _do_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     live_sessions[chat_id] = {"phones": joined, "calls": calls_map, "link": link}
     bump_stat(uid, "live_joins", len(joined))
-    log_event(f"🎧 live join x{len(joined)}", uid)
+    log_event(f"🎧 live join x{len(joined)} in {_fmt_secs(total_secs)}", uid)
     bar, pct = _progress_bar(len(joined), count)
     party = f" {ce('party', '🎉')}" if pct == 100 else ""
 
+    rows = [("Joined", f"{len(joined)} / {count}"), ("Total speed", f"⚡ {_fmt_secs(total_secs)}")]
+    if check_secs is not None:
+        rows.append(("Link check", _fmt_secs(check_secs)))
+        rows.append(("Join time", _fmt_secs(time.monotonic() - t0)))
+    rows.append(("Access", effective_mode(uid)))
     await safe_send(
         msg.edit_text,
         card("ok", "✅", "Live Join Req Success", "your target members joined",
-             "<b>Your Target Members Live Join....</b>\n\n"
-             + tree([("Joined", f"{len(joined)} / {count}"),
-                     ("Access", effective_mode(uid))])
-             + f"\n{bar} {pct}%{party}"),
+             "<b>Your Target Members Live Join....</b>\n\n" + tree(rows) + f"\n{bar} {pct}%{party}"),
         reply_markup=live_inline_kb(),
     )
 
@@ -3133,31 +3231,43 @@ async def got_ch_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     link = ctx.user_data["ch_link"]
     phones = list(accs.keys())[:n]
-    msg = await safe_send(update.message.reply_text, _join_progress("Joining Channel / Group", 0, n))
+    t0 = time.monotonic()
+    msg = await safe_send(update.message.reply_text, _join_progress("Joining Channel / Group", 0, n, t0))
 
-    joined = 0
+    done_n = [0]
     errors = []
-    for phone in phones:
+    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+    last_edit = [0.0]
+
+    async def one(phone):
         info = accs.get(phone)
         if not info:
-            continue
-        try:
-            client = await get_client(phone, info["session"])
-            entity = await _resolve_and_join(client, link)
-            if entity is None:
-                errors.append(f"{phone}: invalid link or no access")
-                continue
-            joined += 1
-            if joined < n:
-                try:
-                    await safe_send(msg.edit_text, _join_progress("Joining Channel / Group", joined, n))
-                except Exception:
-                    pass
-        except FloodWaitError as e:
-            errors.append(f"{phone}: FloodWait {e.seconds}s")
-            _incident("flood", phone, f"FloodWait {e.seconds}s")
-        except Exception as e:
-            errors.append(f"{phone}: {type(e).__name__}: {e}")
+            return
+        async with sem:
+            try:
+                client = await asyncio.wait_for(get_client(phone, info["session"]), timeout=25)
+                entity = await asyncio.wait_for(_resolve_and_join(client, link), timeout=25)
+                if entity is None:
+                    errors.append(f"{phone}: invalid link or no access")
+                    return
+                done_n[0] += 1
+                now = time.monotonic()
+                if now - last_edit[0] >= 1.2:
+                    last_edit[0] = now
+                    try:
+                        await safe_send(msg.edit_text,
+                                        _join_progress("Joining Channel / Group", done_n[0], n, t0))
+                    except Exception:
+                        pass
+            except FloodWaitError as e:
+                errors.append(f"{phone}: FloodWait {e.seconds}s")
+                _incident("flood", phone, f"FloodWait {e.seconds}s")
+            except Exception as e:
+                errors.append(f"{phone}: {type(e).__name__}: {e}")
+
+    await asyncio.gather(*(one(p) for p in phones))
+    joined = done_n[0]
+    secs = time.monotonic() - t0
 
     bar, pct = _progress_bar(joined, n)
     party = f" {ce('party', '🎉')}" if pct == 100 else ""
@@ -3174,7 +3284,7 @@ async def got_ch_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await safe_send(
         msg.edit_text,
         card("ok", "✅", "Channel / Group Join Success", "done",
-             tree([("Joined", f"{joined} / {n}")]) + f"\n{bar} {pct}%{party}"),
+             tree([("Joined", f"{joined} / {n}"), ("Speed", f"⚡ {_fmt_secs(secs)}")]) + f"\n{bar} {pct}%{party}"),
     )
     if errors:
         uniq = _fmt_errors(errors, 4)
@@ -3206,6 +3316,73 @@ def _leave_card(left: int, total: int) -> str:
     return card("ok", "✅", "Your Live Leave Req Success", "session ended",
                 "<b>Your Target Members Live Leaving....</b>\n\n"
                 + tree([("Left", f"{left} / {total}")]) + f"\n{bar} {pct}%{party}")
+
+
+async def _do_hand_raise(chat_id: int, accs: dict) -> tuple:
+    session = live_sessions.get(chat_id)
+    if not session:
+        return None, 0, 0
+    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+
+    async def one(phone):
+        info = accs.get(phone)
+        call = session["calls"].get(phone)
+        if not info or not call:
+            return False
+        async with sem:
+            try:
+                client = await get_client(phone, info["session"])
+                await client(EditGroupCallParticipantRequest(
+                    call=call, participant=InputPeerSelf(), muted=True, raise_hand=True,
+                ))
+                return True
+            except Exception as e:
+                logging.warning(f"[HAND_RAISE] {phone} failed: {e}")
+                return False
+
+    res = await asyncio.gather(*(one(p) for p in session["phones"]))
+    success = sum(1 for r in res if r)
+    return session, success, len(res) - success
+
+
+async def _do_leave(chat_id: int, accs: dict) -> int:
+    session = live_sessions.get(chat_id)
+    if not session:
+        return -1
+    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+    snapshot = []
+    for phone in session["phones"]:
+        _stop_watchdog(phone)
+        st = live_state.pop(phone, {})
+        snapshot.append((phone, st.get("engine"), st.get("chat_id"), session["calls"].get(phone)))
+
+    async def one(phone, engine, vchat, call):
+        info = accs.get(phone)
+        if not info:
+            return False
+        async with sem:
+            try:
+                client = await get_client(phone, info["session"])
+                for h in live_handlers.pop(phone, []):
+                    try:
+                        client.remove_event_handler(h)
+                    except Exception:
+                        pass
+                if engine is not None and vchat is not None:
+                    try:
+                        await engine.leave_call(vchat)
+                    except NotInCallError:
+                        pass
+                elif call:
+                    await client(LeaveGroupCallRequest(call=call, source=0))
+                return True
+            except Exception as e:
+                logging.error(f"[LEAVE] {phone}: {e}")
+                return False
+
+    res = await asyncio.gather(*(one(*s) for s in snapshot))
+    live_sessions.pop(chat_id, None)
+    return sum(1 for r in res if r)
 
 
 async def live_hand_raise_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3262,6 +3439,32 @@ async def cmd_leave(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not has_access(update):
         return
     await _leave_and_reply(update.message.reply_text, update.effective_chat.id)
+
+
+async def _warm_all():
+    """Connect every saved account (and pre-start its call engine) in the background, so the first
+    JOIN LIVE after a restart is just as fast as the later ones."""
+    if _env("WARM_CLIENTS", "1") == "0":
+        return
+    items = list(load_accounts().items())
+    if not items:
+        return
+    eng_max = _env_int("WARM_ENGINES_MAX", 40)
+    sem = asyncio.Semaphore(4)
+    ready = [0]
+
+    async def one(i, phone, info):
+        async with sem:
+            try:
+                c = await asyncio.wait_for(get_client(phone, info["session"]), timeout=40)
+                ready[0] += 1
+                if i < eng_max:
+                    await asyncio.wait_for(_get_engine(phone, c), timeout=40)
+            except Exception as e:
+                logging.info(f"[WARM] {phone}: {type(e).__name__}")
+
+    await asyncio.gather(*(one(i, p, inf) for i, (p, inf) in enumerate(items)))
+    logging.info(f"[WARM] {ready[0]}/{len(items)} accounts ready")
 
 
 # ─── INCIDENT TRACKING & HEALTH CACHE (feeds the dashboard) ───────────────────
@@ -3429,24 +3632,26 @@ async def await_react_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: 
 
     phones = list(accs.keys())[:n]
     emoji = data["emoji"]
-    status = await safe_send(msg.reply_text, _join_progress("Sending Reactions", 0, n))
-    ok = 0
+    t0 = time.monotonic()
+    status = await safe_send(msg.reply_text, _join_progress("Sending Reactions", 0, n, t0))
+    ok_n = [0]
     errors = []
-    for i, phone in enumerate(phones, 1):
-        try:
-            await _react_one(phone, accs[phone], data["peer"], data["msg_id"], emoji)
-            ok += 1
-        except FloodWaitError as e:
-            errors.append(f"{phone}: FloodWait {e.seconds}s")
-            _incident("flood", phone, f"FloodWait {e.seconds}s")
-        except Exception as e:
-            errors.append(f"{phone}: {type(e).__name__}")
-        if i < n and i % 3 == 0:
+    sem = asyncio.Semaphore(JOIN_CONCURRENCY)
+
+    async def one(phone):
+        async with sem:
             try:
-                await safe_send(status.edit_text, _join_progress("Sending Reactions", ok, n))
-            except Exception:
-                pass
-        await asyncio.sleep(0.4)
+                await _react_one(phone, accs[phone], data["peer"], data["msg_id"], emoji)
+                ok_n[0] += 1
+            except FloodWaitError as e:
+                errors.append(f"{phone}: FloodWait {e.seconds}s")
+                _incident("flood", phone, f"FloodWait {e.seconds}s")
+            except Exception as e:
+                errors.append(f"{phone}: {type(e).__name__}")
+
+    await asyncio.gather(*(one(p) for p in phones))
+    ok = ok_n[0]
+    secs = time.monotonic() - t0
 
     ctx.user_data.pop("react", None)
     bar, pct = _progress_bar(ok, n)
@@ -3457,7 +3662,8 @@ async def await_react_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE, aw: 
         status.edit_text,
         card("ok" if ok else "shield", "✅" if ok else "🛡️", "React Done" if ok else "React Failed",
              f"reaction {emoji}",
-             tree([("Sent", f"{ok} / {n}"), ("Failed", str(n - ok))]) + f"\n{bar} {pct}%{party}"),
+             tree([("Sent", f"{ok} / {n}"), ("Failed", str(n - ok)), ("Speed", f"⚡ {_fmt_secs(secs)}")])
+             + f"\n{bar} {pct}%{party}"),
     )
     if errors:
         uniq = _fmt_errors(errors, 4)
@@ -4065,16 +4271,21 @@ async def _engine_join(
             None,
             config=GroupCallConfig(join_as=join_as, auto_start=False),
         )
-    try:
-        await engine.mute(chat_id)
-    except Exception as e:
-        logging.warning(f"[{phone}] engine mute: {e}")
-    try:
-        await client(EditGroupCallParticipantRequest(
-            call=call, participant=InputPeerSelf(), muted=True
-        ))
-    except Exception as e:
-        logging.warning(f"[{phone}] mtproto mute: {e}")
+    async def _engine_mute():
+        try:
+            await engine.mute(chat_id)
+        except Exception as e:
+            logging.warning(f"[{phone}] engine mute: {e}")
+
+    async def _mtproto_mute():
+        try:
+            await client(EditGroupCallParticipantRequest(
+                call=call, participant=InputPeerSelf(), muted=True
+            ))
+        except Exception as e:
+            logging.warning(f"[{phone}] mtproto mute: {e}")
+
+    await asyncio.gather(_engine_mute(), _mtproto_mute())     # both mutes at the same time
     logging.info(f"[{phone}] joined the REAL UDP call (muted)")
 
 
@@ -4139,150 +4350,6 @@ def _stop_watchdog(phone: str):
     task = watchdog_tasks.pop(phone, None)
     if task and not task.done():
         task.cancel()
-
-
-# ─── GLOBAL KEEP-ALIVE SUPERVISOR (every saved account, all the time) ──────────
-# This is separate from _watchdog_loop above: that one only runs while an account is
-# sitting in a live voice chat. This one runs FOREVER for every saved account, whether
-# it's in a call or not, so an account that merely dropped its connection (network
-# hiccup, Telegram restart, idle timeout) is put back online automatically — nobody
-# has to open the bot and press anything.
-#
-# Honest limit: this can only fix a CONNECTION that dropped. It cannot bring back a
-# session Telegram itself revoked (logged out from the phone, "terminate all sessions",
-# password changed, or the account banned) — no bot can do that; that account will show
-# 🔴 dead session and has to be logged in again with ADD ACCOUNT.
-_SUPERVISOR_FAILS: dict = {}   # phone -> consecutive reconnect failures (for backoff + incident text)
-
-
-async def _supervisor_check_one(phone: str, info: dict):
-    try:
-        await get_client(phone, info.get("session", ""))
-        if HEALTH_CACHE.get(phone, {}).get("ok") is False:
-            _incident("recovered", phone, "back online")
-        HEALTH_CACHE[phone] = {"ok": True, "ts": time.time(), "err": ""}
-        _SUPERVISOR_FAILS.pop(phone, None)
-    except asyncio.CancelledError:
-        raise
-    except RuntimeError as e:
-        # session genuinely dead (logged out / revoked / banned) — reconnecting can't fix this
-        was_ok = HEALTH_CACHE.get(phone, {}).get("ok", True)
-        HEALTH_CACHE[phone] = {"ok": False, "ts": time.time(), "err": "dead_session"}
-        if was_ok:
-            _incident("dead", phone, str(e)[:120])
-    except Exception as e:
-        fails = _SUPERVISOR_FAILS.get(phone, 0) + 1
-        _SUPERVISOR_FAILS[phone] = fails
-        if fails in (1, 5) or fails % 20 == 0:
-            _incident("supervisor_retry", phone, f"{type(e).__name__} (attempt {fails})")
-
-
-async def _supervisor_loop():
-    """Runs for the life of the process. One slow/broken account never stops the others,
-    and the loop itself can never die — any surprise exception is logged and it continues."""
-    await asyncio.sleep(5)   # let the bot finish starting up first
-    while True:
-        try:
-            accs = load_accounts()
-            for phone, info in list(accs.items()):
-                try:
-                    await _supervisor_check_one(phone, info)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logging.exception(f"[SUPERVISOR] unexpected failure checking {phone}")
-                await asyncio.sleep(0.4)   # small gap between accounts so Telegram is never hit all at once
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logging.exception("[SUPERVISOR] cycle crashed — retrying anyway")
-        await asyncio.sleep(SUPERVISOR_INTERVAL)
-
-
-def _start_global_supervisor():
-    """Guarded launcher: if _supervisor_loop ever exits unexpectedly, restart it instead of
-    silently leaving every account unmonitored."""
-    async def _guard():
-        delay = 5
-        while True:
-            try:
-                logging.info(f"[SUPERVISOR] started (every {SUPERVISOR_INTERVAL:.0f}s)")
-                await _supervisor_loop()
-                raise RuntimeError("supervisor loop returned unexpectedly")
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logging.exception("[SUPERVISOR] guard: restarting after crash")
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 120)
-    return asyncio.create_task(_guard())
-
-
-async def _do_hand_raise(chat_id: int, accs: dict) -> tuple:
-    session = live_sessions.get(chat_id)
-    if not session:
-        return None, 0, 0
-    phones = session["phones"]
-    calls_map = session["calls"]
-    success = 0
-    fail = 0
-    for phone in phones:
-        info = accs.get(phone)
-        if not info:
-            continue
-        call = calls_map.get(phone)
-        if not call:
-            fail += 1
-            continue
-        try:
-            client = await get_client(phone, info["session"])
-            await client(EditGroupCallParticipantRequest(
-                call=call,
-                participant=InputPeerSelf(),
-                muted=True,
-                raise_hand=True,
-            ))
-            logging.info(f"[HAND_RAISE] {phone} ✅ hand raised")
-            success += 1
-        except Exception as e:
-            logging.warning(f"[HAND_RAISE] {phone} ❌ {e}")
-            fail += 1
-    return session, success, fail
-
-
-async def _do_leave(chat_id: int, accs: dict) -> int:
-    session = live_sessions.get(chat_id)
-    if not session:
-        return -1
-    left = 0
-    for phone in session["phones"]:
-        _stop_watchdog(phone)
-        st = live_state.pop(phone, {})
-        engine = st.get("engine")
-        vchat = st.get("chat_id")
-        call = session["calls"].get(phone)
-        info = accs.get(phone)
-        if not info:
-            continue
-        try:
-            client = await get_client(phone, info["session"])
-            for h in live_handlers.pop(phone, []):
-                try:
-                    client.remove_event_handler(h)
-                except Exception:
-                    pass
-            if engine is not None and vchat is not None:
-                try:
-                    await engine.leave_call(vchat)
-                except NotInCallError:
-                    pass
-            elif call:
-                await client(LeaveGroupCallRequest(call=call, source=0))
-            left += 1
-        except Exception as e:
-            logging.error(f"[LEAVE] {phone}: {e}")
-    del live_sessions[chat_id]
-    return left
 
 
 # ─── REMOVE ACCOUNT / ADMIN CALLBACKS ─────────────────────────────────────────
@@ -4377,6 +4444,7 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("await", None)
     ctx.user_data.pop("bc", None)
     ctx.user_data.pop("react", None)
+    _cancel_live_prep(ctx)
     await _qr_cancel(update.effective_user.id)
     await _cleanup_pending_login(ctx)
     await update.message.reply_text("❌ Cancelled.", reply_markup=main_kb())
@@ -6230,7 +6298,7 @@ async def main():
         await asyncio.sleep(1)
         await app.start()
         await load_owner_names(app.bot)
-        _start_global_supervisor()   # keeps every saved account connected, forever, automatically
+        asyncio.create_task(_warm_all())
         await app.updater.start_polling(
             drop_pending_updates=True,
             allowed_updates=Update.ALL_TYPES,
